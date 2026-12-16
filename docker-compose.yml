@@ -1,0 +1,47 @@
+services:
+  moviebox-addon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: moviebox-stremio-addon
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BIND_ADDR: "0.0.0.0"
+      PORT: "7000"
+      SQLITE_PATH: "/app/data/moviebox_addon.db"
+    ports:
+      # Bind strictly to loopback by default when using Caddy / Nginx / Cloudflare Tunnel
+      - "127.0.0.1:7000:7000"
+    volumes:
+      - addon_data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  # Optional auto-HTTPS reverse proxy: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: moviebox-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - moviebox-addon
+    environment:
+      ADDON_DOMAIN: "${ADDON_DOMAIN:-streams.example.com}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  addon_data:
+  caddy_data:
+  caddy_config:

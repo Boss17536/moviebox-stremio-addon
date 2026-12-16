@@ -1,0 +1,14 @@
+{$ADDON_DOMAIN} {
+    encode zstd gzip
+
+    reverse_proxy moviebox-addon:7000 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+    }
+
+    header {
+        -Server
+        X-Content-Type-Options "nosniff"
+    }
+}

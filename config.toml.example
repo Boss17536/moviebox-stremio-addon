@@ -1,0 +1,26 @@
+# Optional TOML configuration (environment variables and .env override values here)
+secret_key = "change_me_to_random_hex"
+bind_addr = "127.0.0.1"
+port = 7000
+# public_base_url = "https://streams.yourdomain.com"
+
+prefetch_workers = 8
+chunk_size_kb = 1024
+ring_buffer_mb = 64
+head_prefetch_kb = 512
+tail_prefetch_kb = 512
+idle_timeout_secs = 45
+stream_token_ttl_secs = 14400
+
+preferred_audio = ["hindi", "en"]
+hindi_only = true
+prewarm_top_stream = true
+sqlite_path = "./data/moviebox_addon.db"
+
+enable_fourkhdhub = true
+enable_dramachi = true
+fourkhdhub_url = "https://4khdhub.one"
+dramachi_url = "https://api.nodeobjects.com"
+cinemeta_base_url = "https://v3-cinemeta.strem.io"
+hedge_delay_ms = 450
+stream_cache_ttl_secs = 1800
