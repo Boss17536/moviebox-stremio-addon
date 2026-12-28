@@ -1,7 +1,9 @@
+pub mod animeyubi;
 pub mod aniwatch;
 pub mod catflix;
 pub mod cinemeta;
 pub mod consumet;
+pub mod dahmermovies;
 pub mod dramachi;
 pub mod embed_su;
 pub mod fourkhdhub;
@@ -14,6 +16,7 @@ pub mod smashystream;
 pub mod superembed;
 pub mod videasy;
 pub mod vidora;
+pub mod vidrock;
 
 use crate::cache::{
     CacheStore, CachedImdbMeta, CachedStreamBundle, RegisteredTarget, ResolvedStream,
@@ -21,10 +24,14 @@ use crate::cache::{
 };
 use crate::config::AppConfig;
 use crate::metrics::{classify_error, ProviderMetrics};
+use crate::providers::animeyubi::{AnimeYubiClient, DEFAULT_ANIMEYUBI_BASE};
 use crate::providers::aniwatch::AniwatchClient;
 use crate::providers::catflix::CatflixClient;
 use crate::providers::cinemeta::{resolve_imdb_meta, StremioContentId};
 use crate::providers::consumet::ConsumetClient;
+use crate::providers::dahmermovies::{
+    DahmerMoviesClient, DEFAULT_DAHMERMOVIES_BASE, DEFAULT_DAHMERMOVIES_TARGET,
+};
 use crate::providers::dramachi::DramachiClient;
 use crate::providers::embed_su::EmbedSuClient;
 use crate::providers::fourkhdhub::FourKhdHubClient;
@@ -35,12 +42,14 @@ use crate::providers::ollyembed::OllyEmbedClient;
 use crate::providers::ranking::{
     filter_preferred_hindi_streams, format_stremio_stream_with_meta, is_english_subtitle,
     is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
-    sort_subtitles_english_first, StremioStream, StremioSubtitle,
+    score_stream_for_webos_with_cap, sort_subtitles_english_first, StremioStream, StremioSubtitle,
 };
+use crate::user_config::{AudioPref, UserConfig};
 use crate::providers::smashystream::SmashyStreamClient;
 use crate::providers::superembed::SuperEmbedClient;
 use crate::providers::videasy::VideasyClient;
 use crate::providers::vidora::VidoraClient;
+use crate::providers::vidrock::{VidRockClient, DEFAULT_VIDROCK_BASE};
 use crate::remote_config::RemoteConfigState;
 use crate::security::{now_unix_secs, TokenKind, TokenSigner};
 use anyhow::Result;
@@ -83,11 +92,15 @@ pub struct ProviderHub {
     pub consumet: Arc<ConsumetClient>,
     pub videasy: Arc<VideasyClient>,
     pub vidora: Arc<VidoraClient>,
+    pub vidrock: Arc<VidRockClient>,
+    pub dahmermovies: Arc<DahmerMoviesClient>,
+    pub animeyubi: Arc<AnimeYubiClient>,
     pub catflix: Arc<CatflixClient>,
     pub miruro: Arc<MiruroClient>,
     prewarm_inflight: DashSet<String>,
     swr_inflight: DashSet<String>,
     bundle_locks: DashMap<String, Arc<Mutex<()>>>,
+    lookup_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProviderHub {
@@ -108,6 +121,7 @@ impl ProviderHub {
         api_client: reqwest::Client,
         metrics: Arc<ProviderMetrics>,
     ) -> Self {
+        let max_lookups = config.max_concurrent_lookups.max(1);
         let allow_insecure = config.allow_insecure_test_upstream;
         let moviebox = Arc::new(MovieBoxClient::new(
             api_client.clone(),
@@ -201,6 +215,25 @@ impl ProviderHub {
             cache.clone(),
             allow_insecure,
         ));
+        let vidrock = Arc::new(VidRockClient::new(
+            api_client.clone(),
+            DEFAULT_VIDROCK_BASE.to_string(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let dahmermovies = Arc::new(DahmerMoviesClient::new(
+            api_client.clone(),
+            DEFAULT_DAHMERMOVIES_BASE.to_string(),
+            DEFAULT_DAHMERMOVIES_TARGET.to_string(),
+            config.tmdb_api_key.clone(),
+            allow_insecure,
+        ));
+        let animeyubi = Arc::new(AnimeYubiClient::new(
+            api_client.clone(),
+            DEFAULT_ANIMEYUBI_BASE.to_string(),
+            allow_insecure,
+        ));
         let catflix = Arc::new(CatflixClient::new(
             api_client.clone(),
             config.catflix_site_base.clone(),
@@ -239,11 +272,15 @@ impl ProviderHub {
             consumet,
             videasy,
             vidora,
+            vidrock,
+            dahmermovies,
+            animeyubi,
             catflix,
             miruro,
             prewarm_inflight: DashSet::new(),
             swr_inflight: DashSet::new(),
             bundle_locks: DashMap::new(),
+            lookup_semaphore: Arc::new(tokio::sync::Semaphore::new(max_lookups)),
         }
     }
 
@@ -261,18 +298,59 @@ impl ProviderHub {
         content: &StremioContentId,
         base_url: &str,
     ) -> Result<(Vec<StremioStream>, bool, Option<String>)> {
+        self.resolve_streams_with_config(content, base_url, None).await
+    }
+
+    pub async fn resolve_streams_with_config(
+        self: &Arc<Self>,
+        content: &StremioContentId,
+        base_url: &str,
+        user_cfg: Option<&UserConfig>,
+    ) -> Result<(Vec<StremioStream>, bool, Option<String>)> {
         let (bundle, cache_hit) = self.resolve_bundle_swr(content).await?;
         let meta = self.cache.get_imdb_meta(&content.imdb_id, 30 * 24 * 3600);
         let meta_title = meta.as_ref().map(|m| m.title.as_str());
         let meta_year = meta.as_ref().and_then(|m| m.year);
-        let ranked = filter_preferred_hindi_streams(
-            rank_streams_with_cap(
-                bundle.streams,
-                &self.config.preferred_audio,
-                self.config.max_file_size_bytes,
-            ),
-            self.config.hindi_only,
+
+        // Apply user preferences strictly post-cache so the IMDb/episode cache never fragments.
+        let filtered_streams = match user_cfg {
+            Some(cfg) => cfg.filter_streams_post_cache(bundle.streams),
+            None => bundle.streams,
+        };
+
+        let mut ranked = rank_streams_with_cap(
+            filtered_streams,
+            &self.config.preferred_audio,
+            self.config.max_file_size_bytes,
         );
+
+        let ranked = match user_cfg {
+            Some(cfg) => {
+                if cfg.audio != AudioPref::English && cfg.audio != AudioPref::All {
+                    ranked.sort_by(|a, b| {
+                        let sb = score_stream_for_webos_with_cap(
+                            b,
+                            &self.config.preferred_audio,
+                            self.config.max_file_size_bytes,
+                        ) + cfg.audio_bonus(b);
+                        let sa = score_stream_for_webos_with_cap(
+                            a,
+                            &self.config.preferred_audio,
+                            self.config.max_file_size_bytes,
+                        ) + cfg.audio_bonus(a);
+                        sb.cmp(&sa)
+                            .then_with(|| b.height.cmp(&a.height))
+                            .then_with(|| b.cdn_rank.cmp(&a.cdn_rank))
+                    });
+                }
+                match cfg.audio {
+                    AudioPref::All => ranked,
+                    AudioPref::Hindi => filter_preferred_hindi_streams(ranked, true),
+                    _ => filter_preferred_hindi_streams(ranked, self.config.hindi_only),
+                }
+            }
+            None => filter_preferred_hindi_streams(ranked, self.config.hindi_only),
+        };
 
         let mut out = Vec::with_capacity(ranked.len());
         let mut top_target_id: Option<String> = None;
@@ -410,6 +488,11 @@ impl ProviderHub {
     }
 
     async fn refresh_bundle_uncached(&self, content: &StremioContentId) -> Result<CachedStreamBundle> {
+        let _permit = self
+            .lookup_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("lookup semaphore closed"))?;
         let cache_key = content.cache_key();
         let meta = resolve_imdb_meta(
             &self.api_client,
@@ -444,9 +527,10 @@ impl ProviderHub {
         const HARD_TIMEOUT: Duration = Duration::from_secs(7);
         let t_all = Instant::now();
         let mut set: JoinSet<TaskResult> = JoinSet::new();
+        let ultra_fast = self.config.ultra_fast_mode;
 
         // MovieBox (primary signed mobile BFF — always requires Referer/Cookie headers, so skipped in DIRECT_LINK_MODE)
-        if !self.config.direct_link_mode && !self.metrics.is_provider_cooling("mb") {
+        if !ultra_fast && !self.config.direct_link_mode && !self.metrics.is_provider_cooling("mb") {
             let mb = Arc::clone(&self.moviebox);
             let meta = meta.clone();
             let season = content.season;
@@ -479,7 +563,7 @@ impl ProviderHub {
             });
         }
 
-        let allow_anime_providers = meta.is_likely_anime();
+        let allow_anime_providers = !ultra_fast && meta.is_likely_anime();
 
         // Aniwatch-API (Primary anime provider — HiAnime/Zoro v2, +1000 ranking tier)
         if allow_anime_providers
@@ -516,6 +600,51 @@ impl ProviderHub {
             });
         }
 
+        // VidRock (Astra + Lyra — header-free real MPEG-TS HLS, skips Nova)
+        if self.config.enable_vidrock && !self.metrics.is_provider_cooling("vidrock") {
+            let vr = Arc::clone(&self.vidrock);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = vr.fetch_streams(&meta, season, episode).await;
+                let (streams, err) = unpack_streams("VidRock", &meta.imdb_id, res);
+                TaskResult { name: "vidrock", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // DahmerMovies (st.111477.xyz — 4K DV / HDR10 / Remux MKV, 2s per-host spacing)
+        if !ultra_fast && self.config.enable_dahmermovies && !self.metrics.is_provider_cooling("dahmermovies") {
+            let dm = Arc::clone(&self.dahmermovies);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = dm.fetch_streams(&meta, season, episode).await;
+                let (streams, err) = unpack_streams("DahmerMovies", &meta.imdb_id, res);
+                TaskResult { name: "dahmermovies", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // AnimeYubi (ZokoAnime only — adaptive 1080p HLS Sub+Dub, header-free)
+        if allow_anime_providers
+            && self.config.enable_animeyubi
+            && !self.metrics.is_provider_cooling("animeyubi")
+        {
+            let ay = Arc::clone(&self.animeyubi);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = ay.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("AnimeYubi", &meta.imdb_id, res);
+                TaskResult { name: "animeyubi", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
         // Vidora (Prism mbox + natsuki subs + optional Aphrodite)
         if self.config.enable_vidora && !self.metrics.is_provider_cooling("vidora") {
             let vd = Arc::clone(&self.vidora);
@@ -531,7 +660,7 @@ impl ProviderHub {
         }
 
         // Videasy (requires x-cap-pass when gated upstream; graceful 401/403 cooldown)
-        if self.config.enable_videasy && !self.metrics.is_provider_cooling("videasy") {
+        if !ultra_fast && self.config.enable_videasy && !self.metrics.is_provider_cooling("videasy") {
             let ve = Arc::clone(&self.videasy);
             let meta = meta.clone();
             let season = content.season;
@@ -545,7 +674,7 @@ impl ProviderHub {
         }
 
         // Catflix (granite subs + ZCDN/lanes when cap pass configured)
-        if self.config.enable_catflix && !self.metrics.is_provider_cooling("catflix") {
+        if !ultra_fast && self.config.enable_catflix && !self.metrics.is_provider_cooling("catflix") {
             let cf = Arc::clone(&self.catflix);
             let meta = meta.clone();
             let season = content.season;
@@ -559,7 +688,7 @@ impl ProviderHub {
         }
 
         // OllyEmbed
-        if self.config.enable_ollyembed && !self.metrics.is_provider_cooling("oe") {
+        if !ultra_fast && self.config.enable_ollyembed && !self.metrics.is_provider_cooling("oe") {
             let oe = Arc::clone(&self.ollyembed);
             let meta = meta.clone();
             let season = content.season;
@@ -573,7 +702,7 @@ impl ProviderHub {
         }
 
         // SuperEmbed (multiembed.mov fallback)
-        if self.config.enable_superembed && !self.metrics.is_provider_cooling("superembed") {
+        if !ultra_fast && self.config.enable_superembed && !self.metrics.is_provider_cooling("superembed") {
             let se = Arc::clone(&self.superembed);
             let meta = meta.clone();
             let season = content.season;
@@ -587,7 +716,7 @@ impl ProviderHub {
         }
 
         // SmashyStream (embed.smashystream.com fallback)
-        if self.config.enable_smashystream && !self.metrics.is_provider_cooling("smashystream") {
+        if !ultra_fast && self.config.enable_smashystream && !self.metrics.is_provider_cooling("smashystream") {
             let sm = Arc::clone(&self.smashystream);
             let meta = meta.clone();
             let season = content.season;
@@ -601,7 +730,7 @@ impl ProviderHub {
         }
 
         // Embed.su / VidSrc fallback
-        if self.config.enable_embed_su && !self.metrics.is_provider_cooling("embed_su") {
+        if !ultra_fast && self.config.enable_embed_su && !self.metrics.is_provider_cooling("embed_su") {
             let es = Arc::clone(&self.embed_su);
             let meta = meta.clone();
             let season = content.season;
@@ -633,7 +762,7 @@ impl ProviderHub {
         }
 
         // Dramachi
-        if self.config.enable_dramachi && !self.metrics.is_provider_cooling("dr") {
+        if !ultra_fast && self.config.enable_dramachi && !self.metrics.is_provider_cooling("dr") {
             let dr = Arc::clone(&self.dramachi);
             let meta = meta.clone();
             let season = content.season;
@@ -651,7 +780,7 @@ impl ProviderHub {
         }
 
         // 4KHDHub (.dad / .fans HostPool failover)
-        if self.config.enable_fourkhdhub && !self.metrics.is_provider_cooling("4kh") {
+        if !ultra_fast && self.config.enable_fourkhdhub && !self.metrics.is_provider_cooling("4kh") {
             let hd = Arc::clone(&self.fourkhdhub);
             let meta = meta.clone();
             let season = content.season;
@@ -931,6 +1060,7 @@ fn is_catalog_miss(err: &anyhow::Error) -> bool {
         || lower.contains("no 4khdhub match")
         || lower.contains("no dramachi match")
         || lower.contains("no aniwatch candidate")
+        || lower.contains("no animeyubi match")
         || lower.contains("no consumet zoro match")
         || lower.contains("catalog miss")
         || lower.contains("not found")

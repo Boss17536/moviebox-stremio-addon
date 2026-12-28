@@ -59,20 +59,15 @@ jobs:
             method: android-ndk
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset_label: macos-arm64
+            asset_label: macos-dual
             archive: tar.gz
-            method: darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_label: macos-x86_64
-            archive: tar.gz
-            method: darwin
+            method: darwin-dual
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.method == 'darwin-dual' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -118,14 +113,21 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
           cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }}
 
-      - name: Build macOS binary
-        if: matrix.method == 'darwin'
-        run: cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }}
+      - name: Build macOS binaries (arm64 + x86_64 on single runner)
+        if: matrix.method == 'darwin-dual'
+        run: |
+          cargo build --release --target aarch64-apple-darwin --bin ${{ env.BINARY_NAME }}
+          cargo build --release --target x86_64-apple-darwin --bin ${{ env.BINARY_NAME }}
 
       - name: Package release asset
         run: |
           mkdir -p dist
-          if [ "${{ matrix.archive }}" = "exe" ]; then
+          if [ "${{ matrix.method }}" = "darwin-dual" ]; then
+            tar -czf "dist/${BINARY_NAME}-macos-arm64.tar.gz" \
+                -C "target/aarch64-apple-darwin/release" "${BINARY_NAME}"
+            tar -czf "dist/${BINARY_NAME}-macos-x86_64.tar.gz" \
+                -C "target/x86_64-apple-darwin/release" "${BINARY_NAME}"
+          elif [ "${{ matrix.archive }}" = "exe" ]; then
             cp "target/${{ matrix.target }}/release/${BINARY_NAME}.exe" \
                "dist/${BINARY_NAME}-${{ matrix.asset_label }}.exe"
           else

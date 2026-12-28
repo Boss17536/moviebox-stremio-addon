@@ -2637,3 +2637,421 @@ fn infer_public_base_handles_cloudflare_tunnel_and_multi_proxy_headers() {
     );
 }
 
+#[test]
+fn user_config_rejects_unknown_fields_and_oversized_payloads() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use moviebox_stremio_addon::user_config::{AudioPref, MaxQuality, ProviderFilter, UserConfig};
+
+    // Valid allowlisted config round-trips cleanly
+    let valid = UserConfig {
+        audio: AudioPref::Portuguese,
+        max_quality: MaxQuality::Fhd1080,
+        hide_not_web_ready: true,
+        providers: vec![ProviderFilter::Moviebox, ProviderFilter::Fourkhdhub],
+    };
+    let encoded = valid.encode_b64url().unwrap();
+    let decoded = UserConfig::decode_b64url(&encoded).unwrap();
+    assert_eq!(decoded, valid);
+
+    // Arbitrary / SSRF field MUST be rejected
+    let ssrf_payload = URL_SAFE_NO_PAD.encode(r#"{"audio":"english","custom_url":"http://169.254.169.254"}"#);
+    assert!(UserConfig::decode_b64url(&ssrf_payload).is_err());
+
+    // Oversized payload MUST be rejected
+    let huge = "a".repeat(2048);
+    assert!(UserConfig::decode_b64url(&huge).is_err());
+}
+
+#[test]
+fn user_config_filters_post_cache_quality_web_ready_and_providers() {
+    use moviebox_stremio_addon::user_config::{AudioPref, MaxQuality, ProviderFilter, UserConfig};
+
+    let make_stream = |provider: &str, height: u32, fmt: &str, codec: &str, acodec: &str, lang: &str| {
+        ResolvedStream {
+            provider: provider.to_string(),
+            url: "https://cdn.example/v.mp4".to_string(),
+            format: fmt.to_string(),
+            codec: codec.to_string(),
+            audio_codec: acodec.to_string(),
+            audio_language: lang.to_string(),
+            is_hindi: false,
+            is_dual_audio: false,
+            height,
+            file_size: None,
+            filename: None,
+            referer: None,
+            origin: None,
+            user_agent: None,
+            cookie: None,
+            resource_id: None,
+            is_dash: false,
+            is_hls: false,
+            cdn_rank: 90,
+            known_size: None,
+        }
+    };
+
+    let streams = vec![
+        make_stream("4KHDHub", 2160, "MKV", "HEVC", "DTS", "English"),
+        make_stream("MovieBox", 1080, "MP4", "H.264", "AAC", "English"),
+        make_stream("Dramachi", 720, "MP4", "H.264", "AAC", "Portuguese"),
+    ];
+
+    let cfg = UserConfig {
+        audio: AudioPref::Portuguese,
+        max_quality: MaxQuality::Fhd1080,
+        hide_not_web_ready: true,
+        providers: vec![ProviderFilter::Moviebox, ProviderFilter::Dramachi],
+    };
+
+    let filtered = cfg.filter_streams_post_cache(streams);
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.iter().all(|s| s.height <= 1080 && s.format == "MP4"));
+    assert!(cfg.audio_bonus(&filtered[1]) > cfg.audio_bonus(&filtered[0]));
+}
+
+#[test]
+fn fourkhdhub_parse_release_metadata_detects_vc1_and_dts() {
+    use moviebox_stremio_addon::providers::fourkhdhub::parse_release_metadata;
+
+    let meta = parse_release_metadata(
+        "Inception (2010) 1080p BluRay REMUX VC-1 [Hindi DDP 5.1 + English DTS-HD MA 5.1] (FraMeSToR-4KHDHub).mkv",
+        "https://cdn.example/file.mkv",
+        Some(29_000_000_000),
+    );
+    assert_eq!(meta.video_codec, "VC-1");
+    assert_eq!(meta.audio_codec, "DTS");
+    assert_eq!(meta.height, 1080);
+    assert_eq!(meta.container, "MKV");
+}
+
+#[tokio::test]
+async fn public_mode_hard_403_on_proxy_stripped_health_and_rate_limit() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let db_path = std::env::temp_dir().join(format!("mb_pub_test_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let mut cfg = AppConfig::for_test("supersecretkey1234567890", db_path.clone());
+    cfg.public_mode = true;
+    cfg.direct_link_mode = true;
+    cfg.public_rate_limit_rpm = 6;
+    let cfg = Arc::new(cfg);
+
+    let cache = Arc::new(CacheStore::open(&cfg.sqlite_path).unwrap());
+    let signer = TokenSigner::new(&cfg.secret_key, None);
+    let client = HostPool::build_api_client();
+    let metrics = Arc::new(ProviderMetrics::new(60));
+    let hub = Arc::new(ProviderHub::new_with_metrics(
+        Arc::clone(&cfg),
+        Arc::clone(&cache),
+        signer.clone(),
+        client.clone(),
+        Arc::clone(&metrics),
+    ));
+    let proxy = ProxyManager::new_with_clients(
+        Arc::clone(&cfg),
+        Arc::clone(&cache),
+        signer,
+        client.clone(),
+        client,
+        metrics,
+    );
+    let app = build_router(Arc::new(AppState {
+        config: cfg,
+        cache,
+        hub,
+        proxy,
+    }));
+
+    // 1. Hard 403 on proxy endpoints in PUBLIC_MODE=true
+    for path in ["/play/abc", "/hls/abc", "/dash/abc", "/sub/abc"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("x-forwarded-for", "203.0.113.10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} must 403 in public mode");
+    }
+
+    // 2. Stripped /health exposes zero internal hosts/providers
+    let h_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("x-forwarded-for", "203.0.113.11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_resp.status(), StatusCode::OK);
+    let h_bytes = h_resp.into_body().collect().await.unwrap().to_bytes();
+    let h_json: serde_json::Value = serde_json::from_slice(&h_bytes).unwrap();
+    assert_eq!(h_json["status"], "ok");
+    assert_eq!(h_json["publicMode"], true);
+    assert!(h_json.get("movieboxHosts").is_none());
+    assert!(h_json.get("providers").is_none());
+
+    // 3. /configure serves HTML UI
+    let c_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/configure")
+                .header("x-forwarded-for", "203.0.113.12")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status(), StatusCode::OK);
+
+    // 4. Disallowed field in /c/{cfg}/manifest.json returns 400
+    let bad_cfg = URL_SAFE_NO_PAD.encode(r#"{"evil":"http://127.0.0.1"}"#);
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/c/{bad_cfg}/manifest.json"))
+                .header("x-forwarded-for", "203.0.113.13")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Per-IP rate limiter returns 429 after public_rate_limit_rpm (6) hits from same IP
+    let mut got_429 = false;
+    for _ in 0..8 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.json")
+                    .header("x-forwarded-for", "203.0.113.99")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            assert!(r.headers().contains_key("retry-after"));
+            break;
+        }
+    }
+    assert!(got_429, "per-IP rate limiter must trigger 429 in PUBLIC_MODE");
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn test_vidrock_aes256_ctr_decrypt_lane_filter_and_direct_link_safe() {
+    use moviebox_stremio_addon::providers::is_direct_link_safe;
+    use moviebox_stremio_addon::providers::vidrock::{
+        decrypt_vidrock_url, extract_allowed_lanes, should_include_lane,
+    };
+
+    // OpenSSL AES-256-CTR vector (iv=00112233445566778899aabb, counter=iv||BE32(2), 16B tag=0xaa)
+    let enc = "ABEiM0RVZneImaq7FDvPJlEEEmCZBuwFVKKaS89oCypU94chd5-h5ILCbpmje_ooJrNh-Ju5M5Zb20Ppvm3pqqqqqqqqqqqqqqqqqqqqqg";
+    let decrypted = decrypt_vidrock_url(enc).unwrap();
+    assert_eq!(decrypted, "https://vedge.cursed.st/movie/tt1375666/master.m3u8");
+
+    // Strictly allows Astra & Lyra only; skips Nova (PNG/WebP wrapper + 403 w/o Referer) & others.
+    assert!(should_include_lane("Astra"));
+    assert!(should_include_lane("lyra"));
+    assert!(!should_include_lane("Nova"));
+    assert!(!should_include_lane("Atlas"));
+
+    let payload = serde_json::json!({
+        "Nova": { "url": enc, "language": "English", "type": "hls" },
+        "Lyra": { "url": enc, "language": "English", "type": "hls" },
+        "Astra": { "url": enc, "language": "English", "type": "hls" },
+        "Elara": { "url": enc, "language": "Tamil", "type": "hls" }
+    });
+    let lanes = extract_allowed_lanes(&payload);
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[0].lane, "Astra");
+    assert_eq!(lanes[1].lane, "Lyra");
+
+    let s = ResolvedStream {
+        provider: "VidRock".to_string(),
+        url: decrypted,
+        format: "HLS".to_string(),
+        codec: "H.264".to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: "English".to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: 1080,
+        file_size: None,
+        filename: Some("Inception [Astra]".to_string()),
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: true,
+        cdn_rank: 102,
+        known_size: None,
+    };
+    assert!(is_direct_link_safe(&s, false));
+}
+
+#[test]
+fn test_dahmermovies_parse_movie_series_en_before_hi_and_direct_link() {
+    use moviebox_stremio_addon::providers::dahmermovies::parse_dahmer_streams;
+    use moviebox_stremio_addon::providers::is_direct_link_safe;
+
+    let body = serde_json::json!({
+        "streams": [
+            {
+                "name": "720p",
+                "title": "Inception.2010.720p.Hindi.BluRay.x264.mkv\n💾 1.2 GB",
+                "url": "https://cdn.example.com/inception_hi.mkv"
+            },
+            {
+                "name": "4K",
+                "title": "Inception.2010.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.HEVC.English.mkv\n💾 66.3 GB",
+                "url": "https://cdn.example.com/inception_4k.mkv"
+            },
+            {
+                "name": "1080p",
+                "title": "Loki.S01E04.1080p.WEB-DL.HDR10.EAC3.English.mkv\n💾 3.1 GB",
+                "url": "https://cdn.example.com/loki_s01e04.mkv"
+            }
+        ]
+    })
+    .to_string();
+
+    let streams = parse_dahmer_streams(&body, false).unwrap();
+    assert_eq!(streams.len(), 3);
+    // English/global entries strictly precede Hindi-only; 2160p precedes 1080p.
+    assert!(!streams[0].is_hindi);
+    assert_eq!(streams[0].height, 2160);
+    assert_eq!(streams[0].codec, "HEVC");
+    assert_eq!(streams[0].audio_codec, "TrueHD");
+    assert_eq!(streams[0].format, "MKV");
+    assert!(streams[0].filename.as_deref().unwrap().contains("DV"));
+    assert!(streams[0].filename.as_deref().unwrap().contains("HDR10"));
+    assert!(streams[0].filename.as_deref().unwrap().contains("REMUX"));
+    assert!(is_direct_link_safe(&streams[0], false));
+    assert!(!streams[1].is_hindi);
+    assert_eq!(streams[1].height, 1080);
+    assert!(streams[2].is_hindi);
+}
+
+#[test]
+fn test_animeyubi_strict_season_matcher_and_url_unwrap() {
+    use moviebox_stremio_addon::providers::animeyubi::{
+        parse_animeyubi_videos, select_best_anime_match, unwrap_zoko_stream_url,
+        AnimeYubiSearchItem, AnimeYubiSub, AnimeYubiVideo,
+    };
+    use moviebox_stremio_addon::providers::is_direct_link_safe;
+
+    let items = vec![
+        AnimeYubiSearchItem {
+            anime: "Jujutsu Kaisen 3rd Season: The Culling Game Part 1".to_string(),
+            slug: "jjk-s3".to_string(),
+        },
+        AnimeYubiSearchItem {
+            anime: "Jujutsu Kaisen (Dub)".to_string(),
+            slug: "jjk-dub".to_string(),
+        },
+        AnimeYubiSearchItem {
+            anime: "Jujutsu Kaisen 2nd Season".to_string(),
+            slug: "jjk-s2".to_string(),
+        },
+        AnimeYubiSearchItem {
+            anime: "Jujutsu Kaisen".to_string(),
+            slug: "jjk-s1".to_string(),
+        },
+    ];
+    let s1 = select_best_anime_match(&items, "Jujutsu Kaisen", Some(1)).unwrap();
+    assert_eq!(s1.slug, "jjk-s1");
+    let s2 = select_best_anime_match(&items, "Jujutsu Kaisen", Some(2)).unwrap();
+    assert_eq!(s2.slug, "jjk-s2");
+
+    // Reject Season 3 / Part 2 / Movie when Season 1 is missing.
+    let only_s3 = vec![items[0].clone()];
+    assert!(select_best_anime_match(&only_s3, "Jujutsu Kaisen", Some(1)).is_none());
+
+    let wrapped = "https://proxy.example/m3u8-proxy?url=https://hls.dramahot.top/p/abc/master.m3u8?v=2b69&headers=%7B%22referer%22%3A%22https%3A%2F%2Fzokoanime.video%2F%22%7D";
+    assert_eq!(
+        unwrap_zoko_stream_url(wrapped).as_deref(),
+        Some("https://hls.dramahot.top/p/abc/master.m3u8?v=2b69")
+    );
+
+    let videos = vec![
+        AnimeYubiVideo {
+            title: "HD-1".to_string(),
+            audio: "DUB".to_string(),
+            url: wrapped.to_string(),
+            is_public: Some(true),
+            subtitles: vec![],
+        },
+        AnimeYubiVideo {
+            title: "ZokoAnime".to_string(),
+            audio: "DUB".to_string(),
+            url: wrapped.to_string(),
+            is_public: Some(true),
+            subtitles: vec![AnimeYubiSub {
+                name: "English".to_string(),
+                src: "https://subs.example/en.vtt".to_string(),
+            }],
+        },
+    ];
+    let (streams, subs) = parse_animeyubi_videos(&videos, "Jujutsu Kaisen", 1, false);
+    assert_eq!(streams.len(), 1, "must ignore HD-1 and emit only ZokoAnime");
+    assert_eq!(streams[0].provider, "AnimeYubi");
+    assert_eq!(streams[0].audio_language, "English");
+    assert!(is_direct_link_safe(&streams[0], false));
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].language, "eng");
+}
+
+#[tokio::test]
+async fn test_remote_config_parses_tvvvv_domains_json_4khdhub_key() {
+    use moviebox_stremio_addon::remote_config::{apply_remote_config, RemoteConfigPayload};
+
+    let (_router, state, db_path) = build_test_app("tvvvv_domains_json_secret_12345", |_| {});
+    let raw = r#"{"4khdhub":"https://4khdhub.lol","HDHUB4u":"https://new19.hdhub4u.cl"}"#;
+    let payload: RemoteConfigPayload = serde_json::from_str(raw).unwrap();
+    assert_eq!(payload.fourkhdhub_single.as_deref(), Some("https://4khdhub.lol"));
+    let (fkh, _aw, _sm) = apply_remote_config(&state.hub, &payload, false);
+    assert_eq!(fkh, 1);
+    let hosts: Vec<String> = state
+        .hub
+        .fourkhdhub
+        .host_metrics()
+        .into_iter()
+        .map(|h| h.base_url)
+        .collect();
+    assert_eq!(hosts, vec!["https://4khdhub.lol"]);
+
+    // Existing provider filter names match new variants.
+    use moviebox_stremio_addon::user_config::ProviderFilter;
+    assert!(ProviderFilter::Vidrock.matches_provider_name("VidRock"));
+    assert!(ProviderFilter::Dahmermovies.matches_provider_name("DahmerMovies"));
+    assert!(ProviderFilter::Animeyubi.matches_provider_name("AnimeYubi"));
+
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+}
+
+

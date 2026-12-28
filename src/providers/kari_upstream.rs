@@ -1,7 +1,7 @@
 use crate::cache::{CacheStore, CachedImdbMeta, ResolvedStream, ResolvedSubtitle};
 use crate::providers::cinemeta::resolve_tmdb_id;
 use crate::providers::fourkhdhub::{validate_playback_url, DESKTOP_CHROME_UA};
-use crate::providers::{origin_from_url, parse_hls_audio_tracks};
+use crate::providers::parse_hls_audio_tracks;
 use crate::security::now_unix_secs;
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64_STD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -10,18 +10,14 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::JoinSet;
-use tracing::debug;
 use url::Url;
 
 const MOVY_REFERER: &str = "https://www.movy.sx/";
 const MOVY_ORIGIN: &str = "https://www.movy.sx";
 const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
-const MOVY_SHARDS: &[&str] = &[
-    "miami", "boise", "chicago", "reno", "oakland", "seattle", "phoenix", "atlanta", "portland",
-    "austin", "munich", "paris", "cancun", "vegas", "berlin", "delhi",
-];
+// Synced with plugin/providers/moviebox-fast.js v1.4.0: try miami first, seattle only if miami is empty.
+const MOVY_SHARDS: &[&str] = &["miami", "seattle"];
 
 // Exact Kari movysx mvm1 stream cipher constants (ported from Dhairya3391/kari direct.go)
 const CIPHER_SLOTS: usize = 61;
@@ -32,7 +28,9 @@ const CIPHER_MAGIC: &[u8; 4] = b"mvm1";
 pub struct KariUpstreamClient {
     client: reqwest::Client,
     movysx_base: String,
+    #[allow(dead_code)]
     vidgold_api_base: String,
+    #[allow(dead_code)]
     vidgold_player_base: String,
     tmdb_api_key: Option<String>,
     cache: Arc<CacheStore>,
@@ -80,29 +78,8 @@ impl KariUpstreamClient {
             return Err(anyhow!("KariUpstream: no TMDB ID for {}", meta.imdb_id));
         };
 
-        let (mx_res, vg_res) = tokio::join!(
-            self.fetch_movysx(meta, tmdb_id, season, episode),
-            self.fetch_vidgold(meta, tmdb_id, season, episode),
-        );
-
-        let mut streams = Vec::new();
-        let mut subs = Vec::new();
-        let mut seen = HashSet::new();
-        let mut seen_subs = HashSet::new();
-
-        for (st, sb) in [mx_res, vg_res].into_iter().flatten() {
-            for s in st {
-                if seen.insert(s.url.clone()) {
-                    streams.push(s);
-                }
-            }
-            for sub in sb {
-                if seen_subs.insert(sub.url.clone()) {
-                    subs.push(sub);
-                }
-            }
-        }
-        Ok((streams, subs))
+        // Synced with plugin/providers/moviebox-fast.js v1.4.0: MovySX only (VidGold removed — 3-hop 403).
+        self.fetch_movysx(meta, tmdb_id, season, episode).await
     }
 
     async fn fetch_movysx_seed(&self, tmdb_id: u64) -> Result<String> {
@@ -120,7 +97,7 @@ impl KariUpstreamClient {
             .header("Referer", MOVY_REFERER)
             .header("Origin", MOVY_ORIGIN)
             .header("Accept-Language", ACCEPT_LANGUAGE)
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(2200))
             .send()
             .await?
             .error_for_status()?;
@@ -152,7 +129,6 @@ impl KariUpstreamClient {
         let seed = self.fetch_movysx_seed(tmdb_id).await?;
         let is_tv = meta.media_type == "series" || season.is_some() || episode.is_some();
         let media_type = if is_tv { "tv" } else { "movie" };
-        let year = meta.year.map(|y| y.to_string()).unwrap_or_default();
         let se = season.unwrap_or(1);
         let ep = episode.unwrap_or(1);
 
@@ -162,11 +138,8 @@ impl KariUpstreamClient {
         let qs = {
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             query
-                .append_pair("title", &meta.title)
                 .append_pair("mediaType", media_type)
-                .append_pair("year", &year)
                 .append_pair("tmdbId", &tmdb_id.to_string())
-                .append_pair("imdbId", &meta.imdb_id)
                 .append_pair("episodeId", &ep.to_string())
                 .append_pair("seasonId", &se.to_string())
                 .append_pair("enc", "2")
@@ -174,390 +147,143 @@ impl KariUpstreamClient {
             query.finish()
         };
 
-        // Quorum early-exit across city shards: return as soon as 2 shards deliver usable sources
-        // (or hard 3.5s budget expires) so Kari stays sub-second on global English hits.
-        let mut set = JoinSet::new();
+        // Sequential 2-shard fallback (miami -> seattle only if miami is empty), 2200ms per shard.
         for &shard in shards {
-            let client = self.client.clone();
             let url = format!("{}/{shard}/sources?{qs}", self.movysx_base);
-            let seed_owned = seed.clone();
-            set.spawn(async move {
-                let resp = client
-                    .get(&url)
-                    .header("User-Agent", DESKTOP_CHROME_UA)
-                    .header("Referer", MOVY_REFERER)
-                    .header("Origin", MOVY_ORIGIN)
-                    .header("Accept", "application/json, text/plain, */*")
-                    .header("Accept-Language", ACCEPT_LANGUAGE)
-                    .timeout(Duration::from_millis(3200))
-                    .send()
-                    .await
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let body = resp.text().await.ok()?;
-                let plain = decrypt_movysx_payload(body.trim(), &seed_owned, tmdb_id as u32).ok()?;
-                let val: Value = serde_json::from_str(&plain).ok()?;
-                Some((shard, val))
-            });
-        }
+            let resp = match self
+                .client
+                .get(&url)
+                .header("User-Agent", DESKTOP_CHROME_UA)
+                .header("Referer", MOVY_REFERER)
+                .header("Origin", MOVY_ORIGIN)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Accept-Language", ACCEPT_LANGUAGE)
+                .timeout(Duration::from_millis(2200))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                _ => continue,
+            };
+            let Ok(body) = resp.text().await else {
+                continue;
+            };
+            let Ok(plain) = decrypt_movysx_payload(body.trim(), &seed, tmdb_id as u32) else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(&plain) else {
+                continue;
+            };
 
-        let mut streams = Vec::new();
-        let mut subs = Vec::new();
-        let mut seen_urls = HashSet::new();
-        let mut seen_subs = HashSet::new();
-        let mut shards_with_sources = 0usize;
-        let deadline = tokio::time::sleep(Duration::from_millis(3500));
-        tokio::pin!(deadline);
+            let mut streams = Vec::new();
+            let mut subs = Vec::new();
+            let mut seen_urls = HashSet::new();
+            let mut seen_subs = HashSet::new();
 
-        while !set.is_empty() {
-            tokio::select! {
-                biased;
-                res = set.join_next() => {
-                    let Some(Ok(Some((shard, payload)))) = res else { continue };
-                    let before = streams.len();
-                    if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
-                        for src in arr {
-                            let raw_url = src
-                                .get("url")
-                                .or_else(|| src.get("file"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .unwrap_or("");
-                            if raw_url.is_empty() || !self.is_allowed_url(raw_url) || !seen_urls.insert(raw_url.to_string()) {
-                                continue;
-                            }
-                            let quality = src
-                                .get("quality")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("auto")
-                                .trim();
-                            let lang_hint = src
-                                .get("lang")
-                                .or_else(|| src.get("language"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let combined = format!("{quality} {lang_hint}");
-                            let audio_label = classify_movysx_label(&combined);
-                            let is_hls = raw_url.to_ascii_lowercase().contains(".m3u8");
-                            let height = parse_quality_height(quality, raw_url);
-                            let is_en = audio_label == "English";
-
-                            streams.push(ResolvedStream {
-                                provider: "Kari-MovySX".to_string(),
-                                url: raw_url.to_string(),
-                                format: if is_hls { "HLS".to_string() } else { "MP4".to_string() },
-                                codec: "H.264".to_string(),
-                                audio_codec: "AAC".to_string(),
-                                audio_language: audio_label.to_string(),
-                                is_hindi: audio_label == "Hindi",
-                                is_dual_audio: false,
-                                height,
-                                file_size: None,
-                                filename: Some(format!("{} [movysx/{shard}]", meta.title)),
-                                referer: Some(MOVY_REFERER.to_string()),
-                                origin: Some(MOVY_ORIGIN.to_string()),
-                                user_agent: Some(DESKTOP_CHROME_UA.to_string()),
-                                cookie: None,
-                                resource_id: Some(format!("mx-{tmdb_id}-{shard}")),
-                                is_dash: false,
-                                is_hls,
-                                cdn_rank: if is_en { 98 } else { 90 },
-                                known_size: None,
-                            });
-                        }
+            if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
+                for src in arr {
+                    let raw_url = src
+                        .get("url")
+                        .or_else(|| src.get("file"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if raw_url.is_empty() || !self.is_allowed_url(raw_url) || !seen_urls.insert(raw_url.to_string()) {
+                        continue;
                     }
+                    let quality = src
+                        .get("quality")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto")
+                        .trim();
+                    let lang_hint = src
+                        .get("lang")
+                        .or_else(|| src.get("language"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let combined = format!("{quality} {lang_hint}");
+                    let audio_label = classify_movysx_label(&combined);
+                    let is_mp4 = raw_url.to_ascii_lowercase().contains(".mp4");
+                    let is_hls = !is_mp4;
+                    let height = parse_quality_height(quality, raw_url);
+                    let is_en = audio_label == "English";
 
-                    if let Some(arr) = payload.get("subtitles").and_then(|v| v.as_array()) {
-                        for sub in arr {
-                            let sub_url = sub
-                                .get("url")
-                                .or_else(|| sub.get("file"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .unwrap_or("");
-                            let sub_type = sub
-                                .get("type")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if sub_url.is_empty()
-                                || sub_type == "thumbnails"
-                                || sub_url.to_ascii_lowercase().contains(".m3u8")
-                                || !self.is_allowed_url(sub_url)
-                                || !seen_subs.insert(sub_url.to_string())
-                            {
-                                continue;
-                            }
-                            let lang = sub
-                                .get("lang")
-                                .or_else(|| sub.get("language"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("en")
-                                .to_string();
-                            let label = sub
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&lang)
-                                .to_string();
-                            subs.push(ResolvedSubtitle {
-                                provider: "Kari-MovySX".to_string(),
-                                url: sub_url.to_string(),
-                                language: lang,
-                                label,
-                                referer: Some(MOVY_REFERER.to_string()),
-                                origin: Some(MOVY_ORIGIN.to_string()),
-                                user_agent: Some(DESKTOP_CHROME_UA.to_string()),
-                                cookie: None,
-                            });
-                        }
+                    streams.push(ResolvedStream {
+                        provider: "Kari-MovySX".to_string(),
+                        url: raw_url.to_string(),
+                        format: if is_mp4 { "MP4".to_string() } else { "HLS".to_string() },
+                        codec: "H.264".to_string(),
+                        audio_codec: "AAC".to_string(),
+                        audio_language: audio_label.to_string(),
+                        is_hindi: audio_label == "Hindi",
+                        is_dual_audio: false,
+                        height,
+                        file_size: None,
+                        filename: Some(format!("{} [movysx/{shard}]", meta.title)),
+                        referer: Some(MOVY_REFERER.to_string()),
+                        origin: Some(MOVY_ORIGIN.to_string()),
+                        user_agent: Some(DESKTOP_CHROME_UA.to_string()),
+                        cookie: None,
+                        resource_id: Some(format!("mx-{tmdb_id}-{shard}")),
+                        is_dash: false,
+                        is_hls,
+                        cdn_rank: if is_en { 98 } else { 90 },
+                        known_size: None,
+                    });
+                }
+            }
+
+            if let Some(arr) = payload.get("subtitles").and_then(|v| v.as_array()) {
+                for sub in arr {
+                    let sub_url = sub
+                        .get("url")
+                        .or_else(|| sub.get("file"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let sub_type = sub
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if sub_url.is_empty()
+                        || sub_type == "thumbnails"
+                        || sub_url.to_ascii_lowercase().contains(".m3u8")
+                        || !self.is_allowed_url(sub_url)
+                        || !seen_subs.insert(sub_url.to_string())
+                    {
+                        continue;
                     }
-
-                    if streams.len() > before {
-                        shards_with_sources += 1;
-                        if shards_with_sources >= 2 {
-                            set.abort_all();
-                            break;
-                        }
-                    }
-                }
-                _ = &mut deadline => {
-                    set.abort_all();
-                    break;
-                }
-            }
-        }
-
-        // Probe up to 3 HLS masters concurrently for English (`en`) or Original (`ja`/`es`/`fr`/`ko`) audio tags.
-        let probe_indices: Vec<usize> = streams
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_hls && s.audio_language == "Unknown")
-            .take(3)
-            .map(|(i, _)| i)
-            .collect();
-        let probe_futs = probe_indices.into_iter().map(|idx| {
-            let url = streams[idx].url.clone();
-            async move {
-                let text = self
-                    .client
-                    .get(&url)
-                    .header("User-Agent", DESKTOP_CHROME_UA)
-                    .header("Referer", MOVY_REFERER)
-                    .header("Origin", MOVY_ORIGIN)
-                    .timeout(Duration::from_millis(1200))
-                    .send()
-                    .await
-                    .ok()?
-                    .text()
-                    .await
-                    .ok()?;
-                Some((idx, detect_global_hls_language(&text)))
-            }
-        });
-        for (idx, detected) in futures_util::future::join_all(probe_futs)
-            .await
-            .into_iter()
-            .flatten()
-        {
-            if let Some((label, is_dual)) = detected {
-                streams[idx].audio_language = label.to_string();
-                streams[idx].is_dual_audio = is_dual;
-                streams[idx].is_hindi = false;
-                if label == "English" {
-                    streams[idx].cdn_rank = 99;
+                    let lang = sub
+                        .get("lang")
+                        .or_else(|| sub.get("language"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("en")
+                        .to_string();
+                    let label = sub
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&lang)
+                        .to_string();
+                    subs.push(ResolvedSubtitle {
+                        provider: "Kari-MovySX".to_string(),
+                        url: sub_url.to_string(),
+                        language: lang,
+                        label,
+                        referer: Some(MOVY_REFERER.to_string()),
+                        origin: Some(MOVY_ORIGIN.to_string()),
+                        user_agent: Some(DESKTOP_CHROME_UA.to_string()),
+                        cookie: None,
+                    });
                 }
             }
-        }
 
-        Ok((streams, subs))
-    }
-
-    async fn fetch_vidgold(
-        &self,
-        meta: &CachedImdbMeta,
-        tmdb_id: u64,
-        season: Option<u32>,
-        episode: Option<u32>,
-    ) -> Result<(Vec<ResolvedStream>, Vec<ResolvedSubtitle>)> {
-        let is_tv = meta.media_type == "series" || season.is_some() || episode.is_some();
-        let media_type = if is_tv { "tv" } else { "movie" };
-        let se = season.unwrap_or(1);
-        let ep = episode.unwrap_or(1);
-        let referer = if is_tv {
-            format!("{}/embed/tv/{tmdb_id}/{se}/{ep}", self.vidgold_player_base)
-        } else {
-            format!("{}/embed/movie/{tmdb_id}", self.vidgold_player_base)
-        };
-
-        // Check advertised dubs for English (`en`) or Original (`ja`/`es`); fallback to default original lane (`s1`).
-        let key = vidgold_dub_key(media_type, tmdb_id, se, ep);
-        let langs_url = format!("{}/vd/v1/{key}/langs", self.vidgold_api_base);
-        let mut requested_lang: Option<&str> = None;
-        if let Ok(resp) = self
-            .apply_vidgold_headers(self.client.get(&langs_url), &referer)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(langs_json) = resp.json::<Value>().await {
-                    if let Some(arr) = langs_json.get("langs").and_then(|v| v.as_array()) {
-                        let codes: Vec<&str> = arr
-                            .iter()
-                            .filter_map(|e| e.get("c").and_then(|v| v.as_str()))
-                            .collect();
-                        for cand in ["en", "ja", "es"] {
-                            if codes.iter().any(|c| c.eq_ignore_ascii_case(cand)) {
-                                requested_lang = Some(cand);
-                                break;
-                            }
-                        }
-                    }
-                }
+            if !streams.is_empty() {
+                return Ok((streams, subs));
             }
         }
 
-        let (lane, extra_qs) = match requested_lang {
-            Some(code) => ("s3", format!("&audio={code}&hevc=1")),
-            None => ("s1", String::new()),
-        };
-
-        let target_url = if is_tv {
-            format!(
-                "{}/tv?episode={ep}&id={tmdb_id}&mode=json&season={se}&sources={lane}{extra_qs}",
-                self.vidgold_api_base
-            )
-        } else {
-            format!(
-                "{}/movie?id={tmdb_id}&mode=json&sources={lane}{extra_qs}",
-                self.vidgold_api_base
-            )
-        };
-
-        let resp = self
-            .apply_vidgold_headers(self.client.get(&target_url), &referer)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            debug!("VidGold {lane} returned HTTP {}", resp.status());
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let data: Value = resp.json().await?;
-        let Some(src) = data.get("source").filter(|v| v.is_object()) else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-
-        let audio_tag = src
-            .get("audio")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let spoken_iso = data
-            .pointer("/meta/spoken_languages/0/iso_639_1")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let lang_code = if !audio_tag.is_empty() {
-            audio_tag.as_str()
-        } else {
-            spoken_iso.as_str()
-        };
-        let audio_label = match lang_code {
-            "en" | "eng" => "English",
-            "ja" | "jpn" => "Japanese",
-            "es" | "spa" => "Spanish",
-            "fr" | "fre" => "French",
-            "ko" | "kor" => "Korean",
-            "hi" | "hin" => "Hindi",
-            _ => "Original",
-        };
-
-        let mut streams = Vec::new();
-        let origin = origin_from_url(&self.vidgold_player_base);
-        if let Some(u) = src
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if self.is_allowed_url(u) {
-                let is_hls = u.to_ascii_lowercase().contains(".m3u8");
-                let h = src.get("h").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
-                streams.push(ResolvedStream {
-                    provider: "Kari-VidGold".to_string(),
-                    url: u.to_string(),
-                    format: if is_hls { "HLS".to_string() } else { "MP4".to_string() },
-                    codec: "H.264".to_string(),
-                    audio_codec: "AAC".to_string(),
-                    audio_language: audio_label.to_string(),
-                    is_hindi: audio_label == "Hindi",
-                    is_dual_audio: false,
-                    height: if h >= 240 { h } else { 1080 },
-                    file_size: None,
-                    filename: Some(format!("{} [vidgold/{lane}]", meta.title)),
-                    referer: Some(referer.clone()),
-                    origin: origin.clone(),
-                    user_agent: Some(DESKTOP_CHROME_UA.to_string()),
-                    cookie: None,
-                    resource_id: Some(format!("vg-{tmdb_id}-{lane}")),
-                    is_dash: false,
-                    is_hls,
-                    cdn_rank: if audio_label == "English" { 97 } else { 88 },
-                    known_size: None,
-                });
-            }
-        }
-
-        let mut subs = Vec::new();
-        if let Some(arr) = data.get("subtitles").and_then(|v| v.as_array()) {
-            for s in arr {
-                let Some(file) = s.get("file").and_then(|v| v.as_str()).filter(|f| !f.is_empty()) else {
-                    continue;
-                };
-                if !self.is_allowed_url(file) {
-                    continue;
-                }
-                let label = s.get("label").and_then(|v| v.as_str()).unwrap_or("en").to_string();
-                let lang = if label.to_ascii_lowercase().contains("eng") {
-                    "en".to_string()
-                } else {
-                    label.clone()
-                };
-                subs.push(ResolvedSubtitle {
-                    provider: "Kari-VidGold".to_string(),
-                    url: file.to_string(),
-                    language: lang,
-                    label,
-                    referer: Some(referer.clone()),
-                    origin: origin.clone(),
-                    user_agent: Some(DESKTOP_CHROME_UA.to_string()),
-                    cookie: None,
-                });
-            }
-        }
-
-        Ok((streams, subs))
-    }
-
-    fn apply_vidgold_headers(&self, req: reqwest::RequestBuilder, referer: &str) -> reqwest::RequestBuilder {
-        req.header("User-Agent", DESKTOP_CHROME_UA)
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", ACCEPT_LANGUAGE)
-            .header("Origin", &self.vidgold_player_base)
-            .header("Referer", referer)
-            .header(
-                "Sec-Ch-Ua",
-                r#""Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134""#,
-            )
-            .header("Sec-Ch-Ua-Mobile", "?0")
-            .header("Sec-Ch-Ua-Platform", r#""macOS""#)
-            .header("Sec-Fetch-Dest", "empty")
-            .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", "cross-site")
+        Ok((Vec::new(), Vec::new()))
     }
 
     fn is_allowed_url(&self, raw: &str) -> bool {

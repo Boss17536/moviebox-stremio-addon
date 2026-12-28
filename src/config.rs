@@ -55,7 +55,11 @@ struct FileConfig {
     hls_max_concurrent_segs: Option<usize>,
     soft_grace_ms: Option<u64>,
     provider_cooldown_secs: Option<u64>,
+    public_mode: Option<bool>,
+    public_rate_limit_rpm: Option<u32>,
+    max_concurrent_lookups: Option<usize>,
     direct_link_mode: Option<bool>,
+    ultra_fast_mode: Option<bool>,
     remote_config_url: Option<String>,
     preferred_audio: Option<Vec<String>>,
     hindi_only: Option<bool>,
@@ -95,6 +99,9 @@ struct FileConfig {
     videasy_player_base: Option<String>,
     videasy_cap_pass: Option<String>,
     enable_vidora: Option<bool>,
+    enable_vidrock: Option<bool>,
+    enable_dahmermovies: Option<bool>,
+    enable_animeyubi: Option<bool>,
     vidora_site_base: Option<String>,
     vidora_stream_base: Option<String>,
     vidora_subs_base: Option<String>,
@@ -130,7 +137,11 @@ pub struct AppConfig {
     pub hls_max_concurrent_segs: usize,
     pub soft_grace_ms: u64,
     pub provider_cooldown_secs: u64,
+    pub public_mode: bool,
+    pub public_rate_limit_rpm: u32,
+    pub max_concurrent_lookups: usize,
     pub direct_link_mode: bool,
+    pub ultra_fast_mode: bool,
     pub remote_config_url: Option<String>,
     pub preferred_audio: Vec<String>,
     pub hindi_only: bool,
@@ -167,6 +178,9 @@ pub struct AppConfig {
     pub videasy_player_base: String,
     pub videasy_cap_pass: Option<String>,
     pub enable_vidora: bool,
+    pub enable_vidrock: bool,
+    pub enable_dahmermovies: bool,
+    pub enable_animeyubi: bool,
     pub vidora_site_base: String,
     pub vidora_stream_base: String,
     pub vidora_subs_base: String,
@@ -200,11 +214,21 @@ impl AppConfig {
             FileConfig::default()
         };
 
-        let secret_key = env_non_empty("SECRET_KEY")
+        let public_mode = parse_env_bool("PUBLIC_MODE")?
+            .or(file_cfg.public_mode)
+            .unwrap_or(false);
+
+        let mut secret_key = env_non_empty("SECRET_KEY")
             .or(file_cfg.secret_key)
             .unwrap_or_default()
             .trim()
             .to_string();
+
+        if secret_key.is_empty() && public_mode {
+            let mut bytes = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+            secret_key = hex::encode(bytes);
+        }
 
         if secret_key.len() < 16 || secret_key.eq_ignore_ascii_case("change_me_to_random_hex") {
             return Err(ConfigError::MissingOrWeakSecretKey);
@@ -285,8 +309,28 @@ impl AppConfig {
             .unwrap_or(60)
             .clamp(5, 600);
 
-        let direct_link_mode = parse_env_bool("DIRECT_LINK_MODE")?
-            .or(file_cfg.direct_link_mode)
+        let public_rate_limit_rpm = parse_env_u64("PUBLIC_RATE_LIMIT_RPM")?
+            .map(|v| v as u32)
+            .or(file_cfg.public_rate_limit_rpm)
+            .unwrap_or(60)
+            .clamp(5, 1000);
+
+        let max_concurrent_lookups = parse_env_usize("MAX_CONCURRENT_LOOKUPS")?
+            .or(file_cfg.max_concurrent_lookups)
+            .unwrap_or(if public_mode { 16 } else { 32 })
+            .clamp(2, 128);
+
+        // Hard security invariant: PUBLIC_MODE always forces DIRECT_LINK_MODE=true (zero proxy egress).
+        let direct_link_mode = if public_mode {
+            true
+        } else {
+            parse_env_bool("DIRECT_LINK_MODE")?
+                .or(file_cfg.direct_link_mode)
+                .unwrap_or(false)
+        };
+
+        let ultra_fast_mode = parse_env_bool("ULTRA_FAST_MODE")?
+            .or(file_cfg.ultra_fast_mode)
             .unwrap_or(false);
 
         let remote_config_url = env_non_empty("REMOTE_CONFIG_URL").or(file_cfg.remote_config_url);
@@ -502,6 +546,18 @@ impl AppConfig {
             .or(file_cfg.enable_vidora)
             .unwrap_or(true);
 
+        let enable_vidrock = parse_env_bool("ENABLE_VIDROCK")?
+            .or(file_cfg.enable_vidrock)
+            .unwrap_or(true);
+
+        let enable_dahmermovies = parse_env_bool("ENABLE_DAHMERMOVIES")?
+            .or(file_cfg.enable_dahmermovies)
+            .unwrap_or(true);
+
+        let enable_animeyubi = parse_env_bool("ENABLE_ANIMEYUBI")?
+            .or(file_cfg.enable_animeyubi)
+            .unwrap_or(true);
+
         let vidora_site_base = env_non_empty("VIDORA_SITE_BASE")
             .or(file_cfg.vidora_site_base)
             .unwrap_or_else(|| "https://vidora.ac".to_string())
@@ -598,7 +654,11 @@ impl AppConfig {
             hls_max_concurrent_segs,
             soft_grace_ms,
             provider_cooldown_secs,
+            public_mode,
+            public_rate_limit_rpm,
+            max_concurrent_lookups,
             direct_link_mode,
+            ultra_fast_mode,
             remote_config_url,
             preferred_audio,
             hindi_only,
@@ -635,6 +695,9 @@ impl AppConfig {
             videasy_player_base,
             videasy_cap_pass,
             enable_vidora,
+            enable_vidrock,
+            enable_dahmermovies,
+            enable_animeyubi,
             vidora_site_base,
             vidora_stream_base,
             vidora_subs_base,
@@ -672,7 +735,11 @@ impl AppConfig {
             hls_max_concurrent_segs: 4,
             soft_grace_ms: 800,
             provider_cooldown_secs: 60,
+            public_mode: false,
+            public_rate_limit_rpm: 60,
+            max_concurrent_lookups: 32,
             direct_link_mode: false,
+            ultra_fast_mode: false,
             remote_config_url: None,
             preferred_audio: vec!["en".to_string(), "original".to_string()],
             hindi_only: false,
@@ -709,6 +776,9 @@ impl AppConfig {
             videasy_player_base: "https://player.videasy.org".to_string(),
             videasy_cap_pass: None,
             enable_vidora: false,
+            enable_vidrock: false,
+            enable_dahmermovies: false,
+            enable_animeyubi: false,
             vidora_site_base: "https://vidora.ac".to_string(),
             vidora_stream_base: "https://stream.hls.lol".to_string(),
             vidora_subs_base: "https://natsuki.hls.lol".to_string(),

@@ -22,20 +22,11 @@ pub struct VidoraClient {
     site_base: String,
     stream_base: String,
     subs_base: String,
+    #[allow(dead_code)]
     content_base: String,
     tmdb_api_key: Option<String>,
     cache: Arc<CacheStore>,
     allow_insecure_test_upstream: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ContentResponse {
-    #[serde(default)]
-    found: bool,
-    title: Option<String>,
-    url: Option<String>,
-    #[serde(rename = "type")]
-    media_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,40 +109,15 @@ impl VidoraClient {
             meta.title.clone()
         };
 
-        let (prism_res, aph_res, subs_res) = tokio::join!(
+        // Synced with plugin/providers/moviebox-fast.js v1.4.0: query Prism JSON directly
+        // (skips PoW-gated Aphrodite endpoint), while keeping concurrent Natsuki subtitles.
+        let (prism_res, subs_res) = tokio::join!(
             self.fetch_prism(tmdb_id, is_tv, s, e, &filename),
-            self.fetch_aphrodite(tmdb_id, is_tv, s, e, &filename),
             self.fetch_subtitles(tmdb_id, is_tv, s, e),
         );
 
-        let mut streams = Vec::new();
-        let mut seen = HashSet::new();
-        let mut hard_err = None;
-
-        for res in [prism_res, aph_res] {
-            match res {
-                Ok(batch) => {
-                    for st in batch {
-                        if seen.insert(st.url.clone()) {
-                            streams.push(st);
-                        }
-                    }
-                }
-                Err(err) => {
-                    debug!("Vidora lane miss: {err}");
-                    if hard_err.is_none() {
-                        hard_err = Some(err);
-                    }
-                }
-            }
-        }
         let subs = subs_res.unwrap_or_default();
-
-        if streams.is_empty() {
-            if let Some(err) = hard_err {
-                return Err(err);
-            }
-        }
+        let streams = prism_res?;
         Ok((streams, subs))
     }
 
@@ -176,13 +142,15 @@ impl VidoraClient {
             .server
             .unwrap_or_else(|| "Prism".to_string());
 
-        let mut out = Vec::new();
-        let mut last_err: Option<anyhow::Error> = None;
+        let mut mp4s: Vec<ResolvedStream> = Vec::new();
+        let mut hls: Vec<ResolvedStream> = Vec::new();
+        let mut seen = HashSet::new();
+
         for track in payload.tracks {
             let Some(playlist) = track.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
                 continue;
             };
-            if !self.is_allowed_url(&playlist) {
+            if !self.is_allowed_url(&playlist) || !seen.insert(playlist.clone()) {
                 continue;
             }
             if contains_placeholder_marker(&playlist)
@@ -193,53 +161,31 @@ impl VidoraClient {
                 continue;
             }
             let kind = track.kind.unwrap_or_default().to_ascii_lowercase();
-            let (is_dash, is_hls, fmt) = match kind.as_str() {
-                "dash" | "mpd" => (true, false, "DASH".to_string()),
-                "hls" | "m3u8" => (false, true, "HLS".to_string()),
-                "mp4" => (false, false, "MP4".to_string()),
-                _ => {
-                    let lower = playlist.to_ascii_lowercase();
-                    if lower.contains(".mpd") {
-                        (true, false, "DASH".to_string())
-                    } else if lower.contains(".mp4") {
-                        (false, false, "MP4".to_string())
-                    } else {
-                        (false, true, "HLS".to_string())
-                    }
-                }
-            };
-            if is_hls {
-                match self.verify_hls_playable(&playlist).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        debug!("Vidora Prism discarded stand-in/non-M3U8/<1KB HLS track: {playlist}");
-                        continue;
-                    }
-                    Err(e) => {
-                        debug!("Vidora Prism preflight rejected dead HLS track: {e}");
-                        if last_err.is_none() {
-                            last_err = Some(e);
-                        }
-                        continue;
-                    }
-                }
+            let lower = playlist.to_ascii_lowercase();
+            // Skip DASH/MPD tracks (mirrors plugin/providers/moviebox-fast.js).
+            if kind == "dash" || kind == "mpd" || lower.contains(".mpd") {
+                continue;
             }
+            let is_mp4 = kind == "mp4" || (kind != "hls" && kind != "m3u8" && lower.contains(".mp4"));
+            let is_hls = !is_mp4;
+            let fmt = if is_mp4 { "MP4".to_string() } else { "HLS".to_string() };
             // Only hls.lol lane hosts require the Vidora site Referer; direct CDN MP4s reject foreign Referer with 429.
             let referer = if is_hls_lol_host(&playlist) {
                 Some(format!("{}/", self.site_base))
             } else {
                 None
             };
-            let height = parse_vidora_height(track.quality.as_deref().unwrap_or(""));
+            let height = parse_vidora_height(track.quality.as_deref().unwrap_or(""), &playlist);
             let lang_label = normalize_audio_label(track.lang.as_deref(), track.mode.as_deref());
-            out.push(ResolvedStream {
+            let is_hindi = lang_label.eq_ignore_ascii_case("Hindi");
+            let item = ResolvedStream {
                 provider: "Vidora".to_string(),
                 url: playlist,
                 format: fmt,
                 codec: "H.264".to_string(),
                 audio_codec: "AAC".to_string(),
                 audio_language: lang_label,
-                is_hindi: false,
+                is_hindi,
                 is_dual_audio: false,
                 height,
                 file_size: None,
@@ -250,87 +196,53 @@ impl VidoraClient {
                 user_agent: Some(DESKTOP_CHROME_UA.to_string()),
                 cookie: None,
                 resource_id: None,
-                is_dash,
+                is_dash: false,
                 is_hls,
                 cdn_rank: 94,
                 known_size: None,
-            });
-        }
-        if out.is_empty() {
-            if let Some(err) = last_err {
-                return Err(err);
+            };
+            if is_mp4 {
+                mp4s.push(item);
+            } else {
+                hls.push(item);
             }
         }
-        Ok(out)
-    }
 
-    async fn fetch_aphrodite(
-        &self,
-        tmdb_id: u64,
-        is_tv: bool,
-        season: u32,
-        episode: u32,
-        filename: &str,
-    ) -> Result<Vec<ResolvedStream>> {
-        let target = if is_tv {
-            format!("{}/content/tv/{tmdb_id}/{season}/{episode}", self.content_base)
-        } else {
-            format!("{}/content/movie/{tmdb_id}", self.content_base)
-        };
-        let payload: ContentResponse = self.get_json(&target).await?;
-        let playlist = payload.url.unwrap_or_default().trim().to_string();
-        let title = payload.title.as_deref().unwrap_or("").trim();
-        if !payload.found
-            || title.is_empty()
-            || contains_placeholder_marker(title)
-            || playlist.is_empty()
-            || contains_placeholder_marker(&playlist)
-            || !payload.media_type.as_deref().unwrap_or("").eq_ignore_ascii_case("hls")
-            || !self.is_allowed_url(&playlist)
-        {
+        // Prefer direct MP4 immediately with 0 extra verification HTTP calls (mirrors plugin v1.4.0).
+        if !mp4s.is_empty() {
+            return Ok(mp4s);
+        }
+
+        if hls.is_empty() {
             return Ok(Vec::new());
         }
-        match self.verify_hls_playable(&playlist).await {
-            Ok(true) => {}
+
+        // Rank HLS candidates English/Original-first and highest resolution first, then verify
+        // at most the top 1 HLS playlist (fail-closed on 429/errors; avoids per-track fan-out).
+        hls.sort_by(|a, b| {
+            let rank_lang = |s: &ResolvedStream| -> i32 {
+                match s.audio_language.to_ascii_lowercase().as_str() {
+                    "english" => 3,
+                    "original" | "japanese" | "spanish" | "french" | "korean" => 2,
+                    "hindi" | "tamil" | "telugu" => 0,
+                    _ => 1,
+                }
+            };
+            rank_lang(b).cmp(&rank_lang(a)).then_with(|| b.height.cmp(&a.height))
+        });
+
+        let top = hls.remove(0);
+        match self.verify_hls_playable(&top.url).await {
+            Ok(true) => Ok(vec![top]),
             Ok(false) => {
-                debug!("Vidora Aphrodite served stand-in placeholder for tmdb={tmdb_id}");
-                return Ok(Vec::new());
+                debug!("Vidora Prism discarded stand-in/non-M3U8/<1KB HLS track: {}", top.url);
+                Ok(Vec::new())
             }
             Err(e) => {
-                debug!("Vidora Aphrodite preflight rejected dead HLS for tmdb={tmdb_id}: {e}");
-                return Err(e);
+                debug!("Vidora Prism preflight rejected dead HLS track: {e}");
+                Err(e)
             }
         }
-        // Aphrodite CDN expects its own origin as Referer.
-        let ref_origin = Url::parse(&playlist)
-            .ok()
-            .and_then(|u| {
-                let s = u.scheme();
-                let h = u.host_str()?;
-                Some(format!("{s}://{h}/"))
-            });
-        Ok(vec![ResolvedStream {
-            provider: "Vidora".to_string(),
-            url: playlist,
-            format: "HLS".to_string(),
-            codec: "H.264".to_string(),
-            audio_codec: "AAC".to_string(),
-            audio_language: "Unknown".to_string(),
-            is_hindi: false,
-            is_dual_audio: false,
-            height: 1080,
-            file_size: None,
-            filename: Some(filename.to_string()),
-            referer: ref_origin,
-            origin: Some(String::new()),
-            user_agent: Some(DESKTOP_CHROME_UA.to_string()),
-            cookie: None,
-            resource_id: None,
-            is_dash: false,
-            is_hls: true,
-            cdn_rank: 96,
-            known_size: None,
-        }])
     }
 
     /// Fail-closed HLS preflight check: rejects non-200 HTTP responses (e.g. Cloudflare 429 / 1027),
@@ -340,20 +252,9 @@ impl VidoraClient {
         if !master.trim_start().starts_with("#EXTM3U") || contains_placeholder_marker(&master) {
             return Ok(false);
         }
-        // Adaptive master playlist: inspect first variant media playlist for size/duration/markers.
+        // Adaptive master playlist: ensure at least one variant URI exists (0 extra hop, matching JS plugin).
         if master.contains("#EXT-X-STREAM-INF") {
-            let Some(variant_ref) = first_hls_variant(&master) else {
-                return Ok(false);
-            };
-            let variant_url = Url::parse(master_url)
-                .and_then(|b| b.join(&variant_ref))
-                .map(|u| u.to_string())
-                .unwrap_or(variant_ref);
-            if contains_placeholder_marker(&variant_url) {
-                return Ok(false);
-            }
-            let media = self.fetch_playlist_text(&variant_url).await?;
-            return Ok(!is_suspicious_m3u8(&media));
+            return Ok(first_hls_variant(&master).is_some());
         }
         // Direct media playlist: enforce <1KB, marker, and stand-in duration checks directly.
         Ok(!is_suspicious_m3u8(&master))
@@ -366,7 +267,7 @@ impl VidoraClient {
             .header("User-Agent", DESKTOP_CHROME_UA)
             .header("Referer", format!("{}/", self.site_base))
             .header("Origin", &self.site_base)
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_millis(2000))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -432,7 +333,7 @@ impl VidoraClient {
             .header("Referer", format!("{}/", self.site_base))
             .header("Origin", &self.site_base)
             .header("Accept", "application/json")
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_millis(2800))
             .send()
             .await?;
         let code = resp.status().as_u16();
@@ -522,16 +423,20 @@ pub fn is_placeholder_media_playlist(media: &str) -> bool {
     segments > 0 && segments <= PLACEHOLDER_MAX_SEGMENTS && total_secs <= PLACEHOLDER_MAX_SECONDS
 }
 
-fn parse_vidora_height(raw: &str) -> u32 {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("2160") || lower.contains("4k") {
+fn parse_vidora_height(raw: &str, url: &str) -> u32 {
+    let lower = format!("{raw} {url}").to_ascii_lowercase();
+    if lower.contains("2160") || lower.contains("4k") || lower.contains("uhd") {
         2160
-    } else if lower.contains("1080") {
+    } else if lower.contains("1440") || lower.contains("2k") {
+        1440
+    } else if lower.contains("1080") || lower.contains("fhd") {
         1080
     } else if lower.contains("720") {
         720
     } else if lower.contains("480") {
         480
+    } else if lower.contains("360") {
+        360
     } else {
         1080
     }
@@ -543,12 +448,29 @@ fn normalize_audio_label(lang: Option<&str>, mode: Option<&str>) -> String {
         return "Unknown".to_string();
     }
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("en") || lower.contains("english") {
+    let has = |tokens: &[&str]| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| !t.is_empty() && tokens.contains(&t))
+    };
+    if has(&["en", "eng", "english"]) {
         "English".to_string()
-    } else if lower.contains("ja") || lower.contains("japanese") {
+    } else if has(&["ja", "jpn", "japanese"]) {
         "Japanese".to_string()
-    } else if lower.contains("es") || lower.contains("spanish") {
+    } else if has(&["es", "spa", "spanish"]) {
         "Spanish".to_string()
+    } else if has(&["fr", "fre", "fra", "french"]) {
+        "French".to_string()
+    } else if has(&["ko", "kor", "korean"]) {
+        "Korean".to_string()
+    } else if has(&["original"]) {
+        "Original".to_string()
+    } else if has(&["hi", "hin", "hindi"]) {
+        "Hindi".to_string()
+    } else if has(&["ta", "tam", "tamil"]) {
+        "Tamil".to_string()
+    } else if has(&["te", "tel", "telugu"]) {
+        "Telugu".to_string()
     } else if mode.map(|m| m.eq_ignore_ascii_case("dub")).unwrap_or(false) {
         raw.to_string()
     } else {

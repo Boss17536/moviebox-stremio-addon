@@ -940,18 +940,20 @@ pub fn parse_release_metadata(title: &str, url: &str, size_bytes: Option<u64>) -
         "HEVC".to_string()
     } else if lower.contains("av1") {
         "AV1".to_string()
+    } else if lower.contains("vc-1") || lower.contains("vc1") {
+        "VC-1".to_string()
     } else {
         "H.264".to_string()
     };
 
-    let audio_codec = if lower.contains("eac3") || lower.contains("ddp") || lower.contains("dd+") {
+    let audio_codec = if lower.contains("truehd") {
+        "TrueHD".to_string()
+    } else if lower.contains("dts-hd") || lower.contains("dtshd") || lower.contains("dts") {
+        "DTS".to_string()
+    } else if lower.contains("eac3") || lower.contains("ddp") || lower.contains("dd+") {
         "EAC3".to_string()
     } else if lower.contains("ac3") || lower.contains("dd5.1") {
         "AC3".to_string()
-    } else if lower.contains("dts") {
-        "DTS".to_string()
-    } else if lower.contains("truehd") {
-        "TrueHD".to_string()
     } else {
         "AAC".to_string()
     };

@@ -84,6 +84,16 @@ pub fn classify_audio_tier(stream: &ResolvedStream) -> AudioTier {
     }
 }
 
+/// True when a stream uses browser/Smart-TV safe container + video + audio codecs.
+pub fn is_stream_web_ready(stream: &ResolvedStream) -> bool {
+    let fmt_upper = stream.format.to_ascii_uppercase();
+    let vcodec_upper = stream.codec.to_ascii_uppercase();
+    let acodec_upper = stream.audio_codec.to_ascii_uppercase();
+    (stream.is_hls || matches!(fmt_upper.as_str(), "MP4" | "HLS" | "M3U8"))
+        && (vcodec_upper.contains("H.264") || vcodec_upper.contains("AVC") || vcodec_upper.contains("X264"))
+        && acodec_upper.contains("AAC")
+}
+
 /// True when a stream is a fast Tier-1 1080p+ English HLS/MP4 hit suitable for early-exit return.
 pub fn is_fast_english_1080p_hit(stream: &ResolvedStream) -> bool {
     if classify_audio_tier(stream) != AudioTier::English || stream.height < 1080 {
@@ -177,10 +187,11 @@ pub fn score_stream_for_webos_with_cap(
         score += 12;
     }
 
-    // Resolution & smart max file-size cap
+    // Resolution & smart max file-size cap (4K > 1440p > 1080p > 720p > SD, matching Nuvio plugin)
     score += match stream.height {
         2160.. => 120,
-        1080..=2159 => 96,
+        1440..=2159 => 108,
+        1080..=1439 => 96,
         720..=1079 => 64,
         _ => 24,
     };
@@ -500,6 +511,9 @@ fn format_stremio_stream_inner(
         "Consumet" => "CN",
         "Videasy" => "VE",
         "Vidora" => "VD",
+        "VidRock" => "VR",
+        "DahmerMovies" => "DM",
+        "AnimeYubi" => "AY",
         "Catflix" => "CF",
         "Miruro" => "MR",
         other => other,
@@ -516,12 +530,9 @@ fn format_stremio_stream_inner(
         .map(|s| format!(" • 📦 {s}"))
         .unwrap_or_default();
 
-    let fmt_upper = stream.format.to_ascii_uppercase();
     let vcodec_upper = stream.codec.to_ascii_uppercase();
     let acodec_upper = stream.audio_codec.to_ascii_uppercase();
-    let is_web_ready = (stream.is_hls || matches!(fmt_upper.as_str(), "MP4" | "HLS" | "M3U8"))
-        && (vcodec_upper.contains("H.264") || vcodec_upper.contains("AVC") || vcodec_upper.contains("X264"))
-        && acodec_upper.contains("AAC");
+    let is_web_ready = is_stream_web_ready(stream);
     let webos_ok = if is_web_ready {
         " • HW✓"
     } else if !vcodec_upper.contains("AV1")

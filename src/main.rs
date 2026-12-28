@@ -31,7 +31,11 @@ fn pause_if_interactive_windows() {
 /// Zero-friction bootstrap when a user double-clicks the binary without running an installer.
 /// Creates `./data/` and `./.env` with a fresh 64-char hex SECRET_KEY if no config exists yet.
 fn ensure_local_env_if_missing() {
-    if std::env::var("SECRET_KEY").is_ok()
+    let public_mode_env = std::env::var("PUBLIC_MODE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if public_mode_env
+        || std::env::var("SECRET_KEY").is_ok()
         || Path::new(".env").exists()
         || Path::new("config.toml").exists()
     {
@@ -153,7 +157,10 @@ async fn main() -> Result<()> {
     };
 
     info!(
-        "MovieBox Stremio Addon listening on http://{addr} (prefetch_workers={}, chunk_kb={}, ring_mb={}, hls_max_segs={}, soft_grace_ms={}, cooldown_s={}, hindi_only={})",
+        "MovieBox Stremio Addon listening on http://{addr} (public_mode={}, direct_link={}, max_lookups={}, prefetch_workers={}, chunk_kb={}, ring_mb={}, hls_max_segs={}, soft_grace_ms={}, cooldown_s={}, hindi_only={})",
+        config.public_mode,
+        config.direct_link_mode,
+        config.max_concurrent_lookups,
         config.prefetch_workers,
         config.chunk_size_bytes / 1024,
         config.ring_buffer_bytes / (1024 * 1024),

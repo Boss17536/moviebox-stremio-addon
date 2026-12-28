@@ -1,6 +1,6 @@
 [package]
 name = "moviebox-stremio-addon"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 description = "Private, high-speed Stremio Addon backed by MovieBox/Dramachi/4KHDHub with SQLite+LRU caching and parallel HTTP Range ring-buffer proxy"
 

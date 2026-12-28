@@ -14,6 +14,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 pub struct RemoteConfigPayload {
     #[serde(default)]
     pub fourkhdhub_urls: Vec<String>,
+    /// Compatibility with `phisher98/TVVVV` `domains.json` (`"4khdhub": "https://..."`).
+    #[serde(default, rename = "4khdhub")]
+    pub fourkhdhub_single: Option<String>,
     #[serde(default)]
     pub aniwatch_urls: Vec<String>,
     #[serde(default)]
@@ -94,7 +97,13 @@ pub fn apply_remote_config(
     payload: &RemoteConfigPayload,
     allow_insecure_test_upstream: bool,
 ) -> (usize, usize, usize) {
-    let fkh = filter_safe_base_urls(&payload.fourkhdhub_urls, allow_insecure_test_upstream);
+    let mut fkh_raw = payload.fourkhdhub_urls.clone();
+    if let Some(ref single) = payload.fourkhdhub_single {
+        if !single.trim().is_empty() {
+            fkh_raw.push(single.clone());
+        }
+    }
+    let fkh = filter_safe_base_urls(&fkh_raw, allow_insecure_test_upstream);
     let aw = filter_safe_base_urls(&payload.aniwatch_urls, allow_insecure_test_upstream);
     let sm = filter_safe_base_urls(&payload.smashystream_urls, allow_insecure_test_upstream);
     let mb = filter_safe_base_urls(&payload.moviebox_urls, allow_insecure_test_upstream);
