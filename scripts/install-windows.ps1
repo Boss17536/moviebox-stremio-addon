@@ -301,11 +301,9 @@ function Read-TunnelUrl {
 }
 
 function Start-AndVerifyTunnel {
-    # Single tunnel attempt -- killing & recreating resets Cloudflare's trycloudflare.com DNS propagation timer.
-    # Always check Cloudflare DoH JSON FIRST before touching OS DNS so Windows/router never caches NXDOMAIN.
     Remove-Item $TunnelLogPath, $TunnelErrPath -Force
     if (-not $Quiet) {
-        Write-Host '[*] Starting Cloudflare HTTPS Tunnel (waiting for registration + DNS propagation)...' -ForegroundColor Cyan
+        Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)...' -ForegroundColor Cyan
     }
     $tProc = Start-Process -FilePath $CloudflaredPath `
         -ArgumentList @('tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:$Port") `
@@ -329,30 +327,14 @@ function Start-AndVerifyTunnel {
         return @{ Url = $null; Verified = $false; DnsReady = $false }
     }
 
-    $dnsReady = $false
+    # Single fast DoH check (never blocks install, never poisons OS DNS cache)
+    $dnsReady = Test-TunnelDnsReady $tUrl
     $verified = $false
-    for ($w = 0; $w -lt 10; $w++) {
-        if ($tProc.HasExited) { break }
-        if (Test-TunnelDnsReady $tUrl) {
-            $dnsReady = $true
-            # Flush local negative cache once authoritative DoH confirms the A record exists
-            & ipconfig.exe /flushdns >$null 2>&1
-            if (Test-UrlHealthy "$tUrl$BasePrefix/health") {
-                $verified = $true
-                break
-            }
-            if (Get-Command curl.exe) {
-                $null = & curl.exe -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 4 "$tUrl$BasePrefix/health" 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    $verified = $true
-                    break
-                }
-            }
+    if ($dnsReady) {
+        if (Get-Command curl.exe) {
+            $null = & curl.exe -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 3 "$tUrl$BasePrefix/health" 2>$null
+            $verified = ($LASTEXITCODE -eq 0)
         }
-        if (-not $Quiet -and $w -in @(2, 5, 8)) {
-            Write-Host "    Still waiting for Cloudflare DNS to publish $tUrl..." -ForegroundColor DarkGray
-        }
-        Start-Sleep -Seconds 3
     }
     return @{ Url = $tUrl; Verified = $verified; DnsReady = $dnsReady }
 }
@@ -467,20 +449,16 @@ function Show-Summary {
     Write-Host '============================================================' -ForegroundColor $color
     Write-Host " MovieBox Stremio Addon: $statusText ($pidText, ${BindAddr}:$Port)" -ForegroundColor $color
     Write-Host " Mode: ULTRA_FAST_MODE=$($UltraFast.ToString().ToLowerInvariant()) | DIRECT_LINK_MODE=$($DirectMode.ToString().ToLowerInvariant()) | PUBLIC_MODE=$($PublicMode.ToString().ToLowerInvariant())" -ForegroundColor Gray
-    if ($TunnelUrl -and $TunnelVerified) {
+    if ($TunnelUrl) {
         $tPidStr = if ($tProcs.Count -gt 0) { "Tunnel PID $($tProcs[0].ProcessId)" } else { 'Tunnel active' }
         Write-Host ''
-        Write-Host ' [BEST] Universal HTTPS URL (Verified OK - Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
+        Write-Host ' [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
         Write-Host "   $TunnelUrl$BasePrefix/manifest.json" -ForegroundColor White
-        Write-Host "   ($tPidStr - free Quick Tunnel URL resets on reboot)" -ForegroundColor DarkGray
-        Write-Host ''
-    } elseif ($TunnelUrl -and -not $TunnelVerified) {
-        Write-Host ''
-        Write-Host ' [!] Cloudflare Quick Tunnel registered, waiting for trycloudflare.com DNS (~2-5 min):' -ForegroundColor Yellow
-        Write-Host "     $TunnelUrl$BasePrefix/manifest.json" -ForegroundColor DarkGray
-        Write-Host '     Keep this tunnel running (do NOT run addon restart, which resets the DNS timer!).' -ForegroundColor Yellow
-        Write-Host '     Check in ~2 min with: addon status   (then run: ipconfig /flushdns if browser still fails)' -ForegroundColor Gray
-        Write-Host '     For instant permanent HTTPS without trycloudflare.com lag, use Tailscale Funnel (README).' -ForegroundColor Gray
+        if ($TunnelVerified) {
+            Write-Host "   ($tPidStr - live HTTPS verified; resets on PC reboot)" -ForegroundColor DarkGray
+        } else {
+            Write-Host "   ($tPidStr - if it fails to load, wait ~1-3 min for Cloudflare DNS; check: addon status)" -ForegroundColor DarkGray
+        }
         Write-Host ''
     } elseif ($EnableTunnel -and $Action -ne 'status' -and $Action -ne 'url') {
         Write-Host " [!] Tunnel URL not ready yet. Check: $TunnelErrPath" -ForegroundColor Yellow

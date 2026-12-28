@@ -320,18 +320,15 @@ show_summary() {
   echo "============================================================"
   echo " MovieBox Stremio Addon: ${healthy} (${BIND_ADDR}:${PORT})"
   echo " Mode: ULTRA_FAST_MODE=${ULTRA_FAST} | DIRECT_LINK_MODE=${DIRECT_MODE} | PUBLIC_MODE=${PUBLIC_MODE}"
-  if [ -n "${turl}" ] && [ "${tver}" = "1" ]; then
+  if [ -n "${turl}" ]; then
     echo ""
-    echo " [BEST] Universal HTTPS URL (Verified OK - Stremio & Nuvio on PC, Phone, TV):"
+    echo " [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):"
     echo "   ${turl}${BASE_PREFIX}/manifest.json"
-    echo "   (Free Quick Tunnel URL resets on reboot)"
-    echo ""
-  elif [ -n "${turl}" ]; then
-    echo ""
-    echo " [!] Cloudflare Quick Tunnel registered, waiting for trycloudflare.com DNS (~2-5 min):"
-    echo "     ${turl}${BASE_PREFIX}/manifest.json"
-    echo "     Keep it running (do NOT run addon restart, which resets the DNS timer!)."
-    echo "     Check in ~2 min with: addon status   (or use Tailscale Funnel for instant HTTPS)"
+    if [ "${tver}" = "1" ]; then
+      echo "   (Live HTTPS verified; resets on reboot)"
+    else
+      echo "   (If it fails to load, wait ~1-3 min for Cloudflare DNS; check: addon status)"
+    fi
     echo ""
   elif [ -n "${CF_CMD}" ] && ! tunnel_running; then
     echo " [!] Tunnel is stopped. Run: addon"
