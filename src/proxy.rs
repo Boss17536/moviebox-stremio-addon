@@ -5,7 +5,10 @@ use crate::metrics::ProviderMetrics;
 use crate::providers::fourkhdhub::validate_playback_url;
 use crate::providers::moviebox::MOVIEBOX_USER_AGENT;
 use crate::providers::{origin_from_url, stable_target_id};
-use crate::security::{now_unix_secs, sanitize_url_for_log, TokenError, TokenKind, TokenSigner};
+use crate::security::{
+    extract_hls_uris, extract_mpd_uris, now_unix_secs, sanitize_url_for_log,
+    validate_manifest_urls_global, validate_url_dns_global, TokenError, TokenKind, TokenSigner,
+};
 use anyhow::{anyhow, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -234,6 +237,15 @@ impl ProxyManager {
             Ok(t) => t,
             Err(resp) => return resp,
         };
+        if !self.config.allow_insecure_test_upstream {
+            let Ok(parsed) = Url::parse(&target.upstream_url) else {
+                return error_response(StatusCode::FORBIDDEN, "Invalid stream target URL");
+            };
+            if let Err(reason) = validate_url_dns_global(&parsed).await {
+                warn!("Play target blocked by security gateway: {reason}");
+                return error_response(StatusCode::FORBIDDEN, "Stream blocked by security gateway");
+            }
+        }
 
         if target.is_dash {
             return self.handle_dash_manifest(&target, public_base).await;
@@ -308,6 +320,15 @@ impl ProxyManager {
             Ok(t) => t,
             Err(resp) => return resp,
         };
+        if !self.config.allow_insecure_test_upstream {
+            let Ok(parsed) = Url::parse(&target.upstream_url) else {
+                return error_response(StatusCode::FORBIDDEN, "Invalid subtitle URL");
+            };
+            if let Err(reason) = validate_url_dns_global(&parsed).await {
+                warn!("Subtitle target blocked by security gateway: {reason}");
+                return error_response(StatusCode::FORBIDDEN, "Subtitle blocked by security gateway");
+            }
+        }
 
         match fetch_upstream_bytes_with_retry(&self.probe_client, &target, &target.upstream_url, None).await {
             Ok((bytes, upstream_ct)) => {
@@ -344,6 +365,15 @@ impl ProxyManager {
             Ok(u) => u,
             Err(_) => return error_response(StatusCode::FORBIDDEN, "Invalid DASH asset path"),
         };
+        if !self.config.allow_insecure_test_upstream {
+            let Ok(parsed) = Url::parse(&upstream_url) else {
+                return error_response(StatusCode::FORBIDDEN, "Invalid DASH asset URL");
+            };
+            if let Err(reason) = validate_url_dns_global(&parsed).await {
+                warn!("DASH asset blocked by security gateway: {reason}");
+                return error_response(StatusCode::FORBIDDEN, "DASH asset blocked by security gateway");
+            }
+        }
 
         let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
         match fetch_upstream_bytes_with_retry(&self.stream_client, &target, &upstream_url, range_hdr).await {
@@ -383,6 +413,15 @@ impl ProxyManager {
             Ok(t) => t,
             Err(resp) => return resp,
         };
+        if !self.config.allow_insecure_test_upstream {
+            let Ok(parsed) = Url::parse(&target.upstream_url) else {
+                return error_response(StatusCode::FORBIDDEN, "Invalid HLS asset URL");
+            };
+            if let Err(reason) = validate_url_dns_global(&parsed).await {
+                warn!("HLS asset blocked by security gateway: {reason}");
+                return error_response(StatusCode::FORBIDDEN, "HLS asset blocked by security gateway");
+            }
+        }
         let is_playlist_url = target.is_hls || target.upstream_url.to_ascii_lowercase().contains(".m3u8");
         if is_playlist_url {
             return self.handle_hls_manifest(method, &target, public_base).await;
@@ -570,7 +609,22 @@ impl ProxyManager {
                 return error_response(StatusCode::BAD_GATEWAY, "HLS manifest upstream error");
             }
         };
-        let rewritten = self.rewrite_hls_playlist(&raw_playlist, target, public_base);
+        let rewritten = match self
+            .rewrite_hls_playlist(&raw_playlist, target, public_base)
+            .await
+        {
+            Ok(s) => s,
+            Err(reason) => {
+                warn!(
+                    "HLS manifest rejected by security gateway for {}: {reason}",
+                    sanitize_url_for_log(&target.upstream_url)
+                );
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "HLS manifest rejected by security gateway",
+                );
+            }
+        };
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -581,39 +635,59 @@ impl ProxyManager {
             .unwrap()
     }
 
-    fn rewrite_hls_playlist(
+    pub async fn rewrite_hls_playlist(
         &self,
         playlist: &str,
         parent: &RegisteredTarget,
         public_base: &str,
-    ) -> String {
-        let Ok(base_url) = Url::parse(&parent.upstream_url) else {
-            return playlist.to_string();
-        };
-        let uri_re = Regex::new(r#"URI="([^"]+)""#).unwrap();
+    ) -> Result<String, String> {
+        let base_url = Url::parse(&parent.upstream_url)
+            .map_err(|_| "invalid parent HLS manifest URL".to_string())?;
+
+        // Centralized pre-flight sanitizer: extract ALL URIs (segments, keys, maps, variant playlists)
+        // and verify every unique host resolves strictly to globally routable IPs before rewriting.
+        let extracted = extract_hls_uris(playlist);
+        let mut joined_urls = Vec::with_capacity(extracted.len() + 1);
+        if !self.config.allow_insecure_test_upstream {
+            joined_urls.push(base_url.clone());
+        }
+        for raw_ref in &extracted {
+            if raw_ref.is_empty() {
+                return Err("empty URI in HLS manifest".to_string());
+            }
+            let joined = base_url
+                .join(raw_ref)
+                .map_err(|_| format!("unparseable URI in HLS manifest: {raw_ref}"))?;
+            if !self.config.allow_insecure_test_upstream {
+                let abs = joined.to_string();
+                if !validate_playback_url(&abs) {
+                    return Err(format!("URI blocked by playback policy: {}", sanitize_url_for_log(&abs)));
+                }
+            } else if !matches!(joined.scheme(), "http" | "https") {
+                return Err(format!("disallowed scheme in HLS manifest: {}", joined.scheme()));
+            }
+            joined_urls.push(joined);
+        }
+        if !self.config.allow_insecure_test_upstream {
+            validate_manifest_urls_global(&joined_urls).await?;
+        }
+
+        let uri_re = Regex::new(r#"(?i)URI="([^"]+)""#).unwrap();
         let pub_base = public_base.trim_end_matches('/');
         let derived_origin = parent
             .origin
             .clone()
             .or_else(|| parent.referer.as_deref().and_then(origin_from_url));
 
-        let sign_child = |raw_ref: &str| -> String {
-            let Ok(joined) = base_url.join(raw_ref.trim()) else {
-                return raw_ref.to_string();
-            };
+        let sign_child = |raw_ref: &str| -> Result<String, String> {
+            let joined = base_url
+                .join(raw_ref.trim())
+                .map_err(|_| "unparseable HLS URI during rewrite".to_string())?;
             let abs = joined.to_string();
-            let allowed = if self.config.allow_insecure_test_upstream {
-                matches!(joined.scheme(), "http" | "https")
-            } else {
-                validate_playback_url(&abs)
-            };
-            if !allowed {
-                return raw_ref.to_string();
-            }
             let allowed_host = joined
                 .host_str()
                 .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| parent.allowed_host.clone());
+                .ok_or_else(|| "HLS URI missing host".to_string())?;
             let is_hls = abs.to_ascii_lowercase().contains(".m3u8");
             let mime_type = if is_hls {
                 "application/vnd.apple.mpegurl".to_string()
@@ -649,31 +723,41 @@ impl ProxyManager {
             let tok = self
                 .signer
                 .sign(TokenKind::HlsAsset, &asset_id, self.config.stream_token_ttl_secs);
-            format!("{pub_base}/hls/{tok}")
+            Ok(format!("{pub_base}/hls/{tok}"))
         };
 
-        playlist
-            .lines()
-            .map(|line| {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    return String::new();
-                }
-                if trimmed.starts_with('#') {
-                    if trimmed.contains("URI=\"") {
-                        return uri_re
-                            .replace_all(trimmed, |caps: &regex::Captures| {
-                                let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                                format!("URI=\"{}\"", sign_child(inner))
-                            })
-                            .into_owned();
+        let mut out_lines = Vec::new();
+        for line in playlist.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                out_lines.push(String::new());
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                if uri_re.is_match(trimmed) {
+                    let mut rewrite_err: Option<String> = None;
+                    let replaced = uri_re.replace_all(trimmed, |caps: &regex::Captures| {
+                        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                        match sign_child(inner) {
+                            Ok(u) => format!("URI=\"{u}\""),
+                            Err(e) => {
+                                rewrite_err = Some(e);
+                                String::new()
+                            }
+                        }
+                    });
+                    if let Some(e) = rewrite_err {
+                        return Err(e);
                     }
-                    return trimmed.to_string();
+                    out_lines.push(replaced.into_owned());
+                } else {
+                    out_lines.push(trimmed.to_string());
                 }
-                sign_child(trimmed)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+            } else {
+                out_lines.push(sign_child(trimmed)?);
+            }
+        }
+        Ok(out_lines.join("\n"))
     }
 
     async fn handle_dash_manifest(&self, target: &RegisteredTarget, public_base: &str) -> Response {
@@ -693,7 +777,22 @@ impl ProxyManager {
         };
 
         let mpd_text = String::from_utf8_lossy(&bytes).to_string();
-        let rewritten = self.rewrite_mpd_manifest(&mpd_text, target, public_base);
+        let rewritten = match self
+            .rewrite_mpd_manifest(&mpd_text, target, public_base)
+            .await
+        {
+            Ok(s) => s,
+            Err(reason) => {
+                warn!(
+                    "DASH manifest rejected by security gateway for {}: {reason}",
+                    sanitize_url_for_log(&target.upstream_url)
+                );
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "DASH manifest rejected by security gateway",
+                );
+            }
+        };
 
         Response::builder()
             .status(StatusCode::OK)
@@ -705,32 +804,84 @@ impl ProxyManager {
             .unwrap()
     }
 
-    fn rewrite_mpd_manifest(
+    pub async fn rewrite_mpd_manifest(
         &self,
         mpd: &str,
         parent: &RegisteredTarget,
         public_base: &str,
-    ) -> String {
+    ) -> Result<String, String> {
         let base_dir = parent
             .upstream_url
             .rsplit_once('/')
             .map(|(dir, _)| format!("{dir}/"))
             .unwrap_or_else(|| parent.upstream_url.clone());
+        let base_dir_url = Url::parse(&base_dir)
+            .map_err(|_| "invalid parent DASH manifest URL".to_string())?;
 
-        let base_re = Regex::new(r"<BaseURL>([^<]+)</BaseURL>").unwrap();
+        // Centralized pre-flight sanitizer: extract BaseURLs + SegmentTemplate/Initialization/SegmentURL/xlink:href
+        // URIs and validate every unique resolved host against global IP rules before registering any token.
+        let (raw_base_urls, raw_attr_uris) = extract_mpd_uris(mpd);
+        let mut resolved_bases = Vec::with_capacity(raw_base_urls.len().max(1));
+        let mut urls_to_validate = Vec::new();
+        if !self.config.allow_insecure_test_upstream {
+            urls_to_validate.push(base_dir_url.clone());
+        }
+
+        for raw_base in &raw_base_urls {
+            let joined = base_dir_url
+                .join(raw_base)
+                .map_err(|_| format!("unparseable DASH BaseURL: {raw_base}"))?;
+            resolved_bases.push(joined.clone());
+            urls_to_validate.push(joined);
+        }
+        if resolved_bases.is_empty() {
+            resolved_bases.push(base_dir_url.clone());
+        }
+
+        let template_var_re = Regex::new(r"\$[^$]*\$").unwrap();
+        for raw_attr in &raw_attr_uris {
+            // Reject DASH template substitution inside scheme/authority before the path separator.
+            if let Some((_, rest)) = raw_attr.split_once("://") {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.contains('$') {
+                    return Err("template variable in DASH authority blocked".to_string());
+                }
+            }
+            let sanitized_attr = template_var_re.replace_all(raw_attr, "0");
+            for b in &resolved_bases {
+                let joined = b
+                    .join(sanitized_attr.as_ref())
+                    .map_err(|_| format!("unparseable DASH segment URI: {raw_attr}"))?;
+                urls_to_validate.push(joined);
+            }
+        }
+
+        if !self.config.allow_insecure_test_upstream {
+            validate_manifest_urls_global(&urls_to_validate).await?;
+        } else {
+            for u in &urls_to_validate {
+                if !matches!(u.scheme(), "http" | "https") {
+                    return Err(format!("disallowed scheme in DASH manifest: {}", u.scheme()));
+                }
+            }
+        }
+
+        let base_re = Regex::new(r"(?is)<BaseURL(?:\s+[^>]*)?>([^<]+)</BaseURL>").unwrap();
         let mut replaced_any = false;
+        let mut rewrite_err: Option<String> = None;
 
         let out = base_re.replace_all(mpd, |caps: &regex::Captures| {
             replaced_any = true;
             let raw_base = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let resolved = Url::parse(&base_dir)
-                .and_then(|u| u.join(raw_base))
-                .map(|u| u.to_string())
-                .unwrap_or_else(|_| base_dir.clone());
-            let allowed_host = Url::parse(&resolved)
-                .ok()
-                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
-                .unwrap_or_else(|| parent.allowed_host.clone());
+            let Ok(joined) = base_dir_url.join(raw_base.trim()) else {
+                rewrite_err = Some("unparseable DASH BaseURL during rewrite".to_string());
+                return String::new();
+            };
+            let resolved = joined.to_string();
+            let Some(allowed_host) = joined.host_str().map(|s| s.to_ascii_lowercase()) else {
+                rewrite_err = Some("DASH BaseURL missing host".to_string());
+                return String::new();
+            };
 
             let asset_id = format!("{}_dash_{}", parent.id, rand::random::<u32>());
             self.cache.register_ephemeral_target(RegisteredTarget {
@@ -760,8 +911,11 @@ impl ProxyManager {
             )
         });
 
+        if let Some(e) = rewrite_err {
+            return Err(e);
+        }
         if replaced_any {
-            return out.into_owned();
+            return Ok(out.into_owned());
         }
 
         let asset_id = format!("{}_dashbase", parent.id);
@@ -796,10 +950,10 @@ impl ProxyManager {
                 res.push_str(&mpd[..=pos]);
                 res.push_str(&injected);
                 res.push_str(&mpd[pos + 1..]);
-                return res;
+                return Ok(res);
             }
         }
-        mpd.to_string()
+        Ok(mpd.to_string())
     }
 
     /// Proactively warm up a registered target's session, initial chunks, and tail cues

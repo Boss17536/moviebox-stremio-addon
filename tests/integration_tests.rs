@@ -51,8 +51,8 @@ fn build_test_app(secret: &str, mut cfg_mut: impl FnMut(&mut AppConfig)) -> (Rou
     let config = Arc::new(cfg);
     let cache = Arc::new(CacheStore::open(&config.sqlite_path).unwrap());
     let signer = TokenSigner::new(&config.secret_key, config.stream_signing_secret.as_deref());
-    let api_client = HostPool::build_api_client();
-    let stream_client = HostPool::build_stream_client();
+    let api_client = HostPool::build_api_client_for_test();
+    let stream_client = HostPool::build_stream_client_for_test();
     let metrics = Arc::new(ProviderMetrics::new(config.provider_cooldown_secs));
     let hub = Arc::new(ProviderHub::new_with_metrics(
         Arc::clone(&config),
@@ -954,11 +954,13 @@ async fn test_hedged_host_pool_failover_and_idle_reap() {
     let config = Arc::new(cfg);
     let cache = Arc::new(CacheStore::open(&config.sqlite_path).unwrap());
     let signer = TokenSigner::new(&config.secret_key, None);
-    let proxy = ProxyManager::new(
+    let proxy = ProxyManager::new_with_clients(
         Arc::clone(&config),
         Arc::clone(&cache),
         signer.clone(),
-        HostPool::build_stream_client(),
+        HostPool::build_stream_client_for_test(),
+        HostPool::build_api_client_for_test(),
+        Arc::new(ProviderMetrics::new(config.provider_cooldown_secs)),
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1744,7 +1746,7 @@ async fn test_phase2_new_provider_parsers_and_consumet() {
     let db_path = test_db_path("consumet");
     let cache = Arc::new(CacheStore::open(&db_path).unwrap());
     let cn = ConsumetClient::new(
-        HostPool::build_api_client(),
+        HostPool::build_api_client_for_test(),
         vec![bad_451_base, base],
         100,
         cache,
@@ -1878,7 +1880,7 @@ async fn test_aniwatch_superembed_smashystream_and_direct_link_mode() {
 
     let db_path = test_db_path("aniwatch");
     let cache = Arc::new(CacheStore::open(&db_path).unwrap());
-    let aw = AniwatchClient::new(HostPool::build_api_client(), vec![base], 100, cache, true);
+    let aw = AniwatchClient::new(HostPool::build_api_client_for_test(), vec![base], 100, cache, true);
     let meta = CachedImdbMeta {
         imdb_id: "tt9335498".to_string(),
         media_type: "series".to_string(),
@@ -2180,7 +2182,7 @@ async fn test_vidora_fail_closed_on_429_worker_quota() {
     let db_path = test_db_path("vidora_429");
     let cache = Arc::new(CacheStore::open(&db_path).unwrap());
     let vd = VidoraClient::new(
-        HostPool::build_api_client(),
+        HostPool::build_api_client_for_test(),
         base.clone(),
         base.clone(),
         base.clone(),
@@ -2855,6 +2857,190 @@ async fn public_mode_hard_403_on_proxy_stripped_health_and_rate_limit() {
         }
     }
     assert!(got_429, "per-IP rate limiter must trigger 429 in PUBLIC_MODE");
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn test_security_gateway_blocks_ssrf_rebind_redirects_and_manifests() {
+    use moviebox_stremio_addon::security::{
+        extract_hls_uris, extract_mpd_uris, is_globally_routable, AntiRebindResolver,
+    };
+    use reqwest::dns::Resolve;
+    use std::net::IpAddr;
+
+    // 1. Exhaustive IPv4/IPv6 global routability checks
+    let blocked = [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.0.2.1",
+        "192.168.1.36",
+        "198.18.0.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "2001:db8::1",
+        "2002:7f00:1::",
+    ];
+    for ip_str in blocked {
+        let ip: IpAddr = ip_str.parse().unwrap();
+        assert!(!is_globally_routable(ip), "{ip_str} must be blocked");
+    }
+    for ok_ip in ["1.1.1.1", "8.8.8.8", "104.16.230.132", "2606:4700:4700::1111"] {
+        let ip: IpAddr = ok_ip.parse().unwrap();
+        assert!(is_globally_routable(ip), "{ok_ip} must be allowed");
+    }
+
+    // 2. AntiRebindResolver rejects internal hostnames & literals
+    let resolver = AntiRebindResolver;
+    for host in ["localhost", "127.0.0.1", "169.254.169.254", "metadata.google.internal"] {
+        let name: reqwest::dns::Name = host.parse().unwrap();
+        assert!(resolver.resolve(name).await.is_err(), "{host} must be rejected by AntiRebindResolver");
+    }
+
+    // 3. Centralized URL+DNS validator blocks raw loopback/IMDS literals (since reqwest skips dns_resolver for literals)
+    //    AND strict_redirect_policy blocks a real 302 redirect to loopback.
+    let secret_srv = Router::new()
+        .route("/secret", get(|| async { "TOP_SECRET" }))
+        .route(
+            "/redir",
+            get(|| async {
+                axum::response::Redirect::temporary("http://127.0.0.1:7000/secret")
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, secret_srv).await.unwrap();
+    });
+
+    for bad_url in [
+        format!("http://127.0.0.1:{port}/secret"),
+        "http://169.254.169.254/latest/meta-data/".to_string(),
+        "http://[::ffff:127.0.0.1]/secret".to_string(),
+        "http://localhost/secret".to_string(),
+        "file:///etc/passwd".to_string(),
+    ] {
+        let u = url::Url::parse(&bad_url).unwrap();
+        assert!(
+            moviebox_stremio_addon::security::validate_url_dns_global(&u)
+                .await
+                .is_err(),
+            "{bad_url} must be rejected by validate_url_dns_global"
+        );
+    }
+
+    let redirect_test_client = reqwest::Client::builder()
+        .redirect(moviebox_stremio_addon::security::strict_redirect_policy(5))
+        .build()
+        .unwrap();
+    let redir_err = redirect_test_client
+        .get(format!("http://127.0.0.1:{port}/redir"))
+        .send()
+        .await;
+    assert!(
+        redir_err.is_err(),
+        "strict_redirect_policy must block 302 redirect to 127.0.0.1"
+    );
+
+    // 4. Manifest URI extractors catch keys, maps, segments, BaseURLs, and SegmentTemplates
+    let bad_hls = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://169.254.169.254/latest/meta-data/\"\nseg0.ts\n";
+    let hls_uris = extract_hls_uris(bad_hls);
+    assert_eq!(hls_uris.len(), 2);
+    assert!(hls_uris[0].contains("169.254.169.254"));
+
+    let bad_mpd = r#"<MPD><BaseURL>http://127.0.0.1:7000/</BaseURL><Period><AdaptationSet><Representation><SegmentTemplate initialization="http://169.254.169.254/init.mp4" media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+    let (bases, attrs) = extract_mpd_uris(bad_mpd);
+    assert_eq!(bases, vec!["http://127.0.0.1:7000/"]);
+    assert_eq!(attrs.len(), 2);
+
+    // 5. Strict proxy rejects poisoned HLS & DASH manifests (even if parent host matches)
+    let db_path = test_db_path("ssrf_manifest");
+    let mut cfg = AppConfig::for_test("ssrf_test_secret_1234567890", db_path.clone());
+    cfg.allow_insecure_test_upstream = false;
+    let cfg = Arc::new(cfg);
+    let cache = Arc::new(CacheStore::open(&cfg.sqlite_path).unwrap());
+    let signer = TokenSigner::new(&cfg.secret_key, None);
+    let proxy = ProxyManager::new_with_clients(
+        Arc::clone(&cfg),
+        Arc::clone(&cache),
+        signer.clone(),
+        HostPool::build_stream_client(),
+        HostPool::build_api_client(),
+        Arc::new(ProviderMetrics::new(60)),
+    );
+
+    let parent_hls = moviebox_stremio_addon::cache::RegisteredTarget {
+        id: "t_hls_ssrf".to_string(),
+        upstream_url: "https://1.1.1.1/video/master.m3u8".to_string(),
+        allowed_host: "1.1.1.1".to_string(),
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        mime_type: "application/vnd.apple.mpegurl".to_string(),
+        filename: None,
+        is_dash: false,
+        is_hls: true,
+        media_key: None,
+        season: None,
+        episode: None,
+        expires_at: moviebox_stremio_addon::security::now_unix_secs() + 600,
+        known_size: None,
+    };
+    cache.register_target(parent_hls.clone());
+    assert!(
+        proxy
+            .rewrite_hls_playlist(bad_hls, &parent_hls, "https://example.com")
+            .await
+            .is_err(),
+        "HLS manifest referencing 169.254.169.254 must be rejected"
+    );
+    let good_hls = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttps://1.1.1.1/seg0.ts\n";
+    assert!(
+        proxy
+            .rewrite_hls_playlist(good_hls, &parent_hls, "https://example.com")
+            .await
+            .is_ok(),
+        "HLS manifest with strictly global IP must succeed"
+    );
+    let parent_dash = moviebox_stremio_addon::cache::RegisteredTarget {
+        id: "t_dash_ssrf".to_string(),
+        is_dash: true,
+        is_hls: false,
+        upstream_url: "https://1.1.1.1/video/manifest.mpd".to_string(),
+        mime_type: "application/dash+xml".to_string(),
+        ..parent_hls
+    };
+    assert!(
+        proxy
+            .rewrite_mpd_manifest(bad_mpd, &parent_dash, "https://example.com")
+            .await
+            .is_err(),
+        "DASH manifest referencing 127.0.0.1 / 169.254.169.254 must be rejected"
+    );
+    let bad_mpd_template_host = r#"<MPD><Period><AdaptationSet><Representation><SegmentTemplate initialization="https://$Host$/init.mp4" media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+    assert!(
+        proxy
+            .rewrite_mpd_manifest(bad_mpd_template_host, &parent_dash, "https://example.com")
+            .await
+            .is_err(),
+        "DASH manifest with template variable in authority must be rejected"
+    );
 
     let _ = std::fs::remove_file(&db_path);
 }

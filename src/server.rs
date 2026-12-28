@@ -14,6 +14,7 @@ use axum::routing::get;
 use axum::Router;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
@@ -27,10 +28,15 @@ pub struct AppState {
     pub proxy: Arc<ProxyManager>,
 }
 
+const MAX_RATE_LIMIT_BUCKETS: usize = 4096;
+const PRUNE_TARGET_BUCKETS: usize = 3072;
+
 /// Lock-free per-IP fixed-window rate limiter used in PUBLIC_MODE=true.
+/// Enforces a hard bucket cap with oldest-entry eviction to resist spoofed-IP memory floods.
 #[derive(Clone)]
 struct PublicRateLimiter {
-    buckets: Arc<DashMap<String, (u64, u32)>>,
+    buckets: Arc<DashMap<String, (u64, u32, u64)>>,
+    seq: Arc<AtomicU64>,
     max_rpm: u32,
 }
 
@@ -38,17 +44,33 @@ impl PublicRateLimiter {
     fn new(max_rpm: u32) -> Self {
         Self {
             buckets: Arc::new(DashMap::new()),
+            seq: Arc::new(AtomicU64::new(0)),
             max_rpm: max_rpm.max(1),
         }
     }
 
     fn check(&self, headers: &HeaderMap) -> bool {
         let now_min = now_unix_secs() / 60;
-        if self.buckets.len() > 4096 {
-            self.buckets.retain(|_, (min, _)| *min >= now_min);
-        }
         let ip = extract_client_ip(headers);
-        let mut entry = self.buckets.entry(ip).or_insert((now_min, 0));
+        let is_new = !self.buckets.contains_key(&ip);
+        if is_new && self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            self.buckets.retain(|_, (min, _, _)| *min >= now_min);
+            if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                let mut entries: Vec<(String, u64, u64)> = self
+                    .buckets
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().0, e.value().2))
+                    .collect();
+                entries.sort_unstable_by_key(|(_, min, seq)| (*min, *seq));
+                let remove_count = self.buckets.len().saturating_sub(PRUNE_TARGET_BUCKETS);
+                for (k, _, _) in entries.into_iter().take(remove_count) {
+                    self.buckets.remove(&k);
+                }
+            }
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut entry = self.buckets.entry(ip).or_insert((now_min, 0, seq));
+        entry.2 = seq;
         if entry.0 != now_min {
             entry.0 = now_min;
             entry.1 = 1;
@@ -63,13 +85,14 @@ impl PublicRateLimiter {
 }
 
 fn extract_client_ip(headers: &HeaderMap) -> String {
+    let clamp = |s: &str| -> String { s.chars().take(64).collect() };
     if let Some(ip) = headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return ip.to_string();
+        return clamp(ip);
     }
     if let Some(xff) = headers
         .get("x-forwarded-for")
@@ -78,7 +101,7 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return xff.to_string();
+        return clamp(xff);
     }
     if let Some(xri) = headers
         .get("x-real-ip")
@@ -86,7 +109,7 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return xri.to_string();
+        return clamp(xri);
     }
     "unknown".to_string()
 }

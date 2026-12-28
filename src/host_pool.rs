@@ -1,6 +1,9 @@
+use crate::security::{strict_redirect_policy, AntiRebindResolver};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const MAX_SAFE_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct HostMetrics {
@@ -38,8 +41,10 @@ impl HostPool {
     }
 
     /// Build a persistent warm HTTP/2 + keep-alive reqwest Client for API, metadata, probe, and HLS manifest calls.
+    /// Hardened with `AntiRebindResolver` and `strict_redirect_policy` to prevent SSRF and DNS rebinding.
     pub fn build_api_client() -> reqwest::Client {
         reqwest::Client::builder()
+            .dns_resolver(Arc::new(AntiRebindResolver))
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(Duration::from_secs(120))
             .tcp_keepalive(Duration::from_secs(30))
@@ -50,14 +55,48 @@ impl HostPool {
             .http2_keep_alive_while_idle(true)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::limited(8))
+            .redirect(strict_redirect_policy(MAX_SAFE_REDIRECTS))
             .build()
             .expect("reqwest client build failed")
     }
 
     /// Build a high-throughput streaming reqwest Client using multi-connection HTTP/1.1 + TCP_NODELAY
     /// so parallel Range workers each get an independent TCP congestion window instead of contending on one H2 flow.
+    /// Hardened with `AntiRebindResolver` and `strict_redirect_policy` to prevent SSRF and DNS rebinding.
     pub fn build_stream_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .dns_resolver(Arc::new(AntiRebindResolver))
+            .pool_max_idle_per_host(24)
+            .pool_idle_timeout(Duration::from_secs(120))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .http1_only()
+            .connect_timeout(Duration::from_secs(6))
+            .read_timeout(Duration::from_secs(20))
+            .redirect(strict_redirect_policy(MAX_SAFE_REDIRECTS))
+            .build()
+            .expect("reqwest stream client build failed")
+    }
+
+    /// Unhardened API client strictly for automated integration tests talking to `127.0.0.1` mock servers.
+    /// Never call this in production code.
+    pub fn build_api_client_for_test() -> reqwest::Client {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(32)
+            .pool_idle_timeout(Duration::from_secs(120))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .http2_adaptive_window(true)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .expect("reqwest test client build failed")
+    }
+
+    /// Unhardened streaming client strictly for automated integration tests talking to `127.0.0.1` mock servers.
+    /// Never call this in production code.
+    pub fn build_stream_client_for_test() -> reqwest::Client {
         reqwest::Client::builder()
             .pool_max_idle_per_host(24)
             .pool_idle_timeout(Duration::from_secs(120))
@@ -66,9 +105,9 @@ impl HostPool {
             .http1_only()
             .connect_timeout(Duration::from_secs(6))
             .read_timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::limited(8))
+            .redirect(reqwest::redirect::Policy::limited(5))
             .build()
-            .expect("reqwest stream client build failed")
+            .expect("reqwest test stream client build failed")
     }
 
     /// Return host indices and base URLs sorted by health + lowest EWMA latency.

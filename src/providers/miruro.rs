@@ -72,6 +72,7 @@ impl MiruroClient {
     ) -> Self {
         // No-redirect client so HEAD /watch/{id}/x?ep=1 captures the canonical 301 Location header.
         let probe_client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(crate::security::AntiRebindResolver))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(4))

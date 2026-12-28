@@ -170,21 +170,32 @@ async fn main() -> Result<()> {
         config.hindi_only,
     );
     if let Some(ref base) = config.public_base_url {
-        info!("Stremio manifest URL configured under {base}/[SECRET_KEY]/manifest.json");
+        if config.public_mode {
+            info!("Stremio manifest URL configured under {base}/manifest.json");
+        } else {
+            info!("Stremio manifest URL configured under {base}/[SECRET_KEY]/manifest.json");
+        }
     }
 
     if io::stdout().is_terminal() {
         println!();
         println!("============================================================");
         println!(" MovieBox Stremio Addon is running! (http://{addr})");
-        println!(
-            " This PC URL (Stremio/Nuvio): http://127.0.0.1:{port}/{}/manifest.json",
-            config.secret_key
-        );
-        println!(
-            " Health Check               : http://127.0.0.1:{port}/{}/health",
-            config.secret_key
-        );
+        if config.public_mode {
+            println!(
+                " Public URL (Stremio/Nuvio) : http://127.0.0.1:{port}/manifest.json"
+            );
+            println!(" Health Check               : http://127.0.0.1:{port}/health");
+        } else {
+            println!(
+                " This PC URL (Stremio/Nuvio): http://127.0.0.1:{port}/{}/manifest.json",
+                config.secret_key
+            );
+            println!(
+                " Health Check               : http://127.0.0.1:{port}/{}/health",
+                config.secret_key
+            );
+        }
         println!();
         println!(" Keep this window open while watching (Ctrl+C to stop).");
         println!(" For automatic HTTPS on phones & TVs, run the 1-line installer:");

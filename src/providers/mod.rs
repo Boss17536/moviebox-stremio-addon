@@ -488,11 +488,13 @@ impl ProviderHub {
     }
 
     async fn refresh_bundle_uncached(&self, content: &StremioContentId) -> Result<CachedStreamBundle> {
-        let _permit = self
-            .lookup_semaphore
-            .acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("lookup semaphore closed"))?;
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.lookup_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("lookup semaphore acquire timed out after 5s"))?
+        .map_err(|_| anyhow::anyhow!("lookup semaphore closed"))?;
         let cache_key = content.cache_key();
         let meta = resolve_imdb_meta(
             &self.api_client,
