@@ -64,14 +64,17 @@ if ($running) {
     Start-Sleep -Milliseconds 500
 }
 
-# Stop only our managed cloudflared instance (never touch unrelated tunnels)
-try {
-    $managedTunnels = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -eq $CloudflaredPath -or $_.CommandLine -like '*127.0.0.1:7000*' }
-    foreach ($t in $managedTunnels) {
-        Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue
-    }
-} catch {}
+# Stop only our managed cloudflared instance when explicitly asked to disable/reset it.
+# By default, keep an existing tunnel alive across updates so its propagated trycloudflare.com URL stays intact!
+if (-not $EnableTunnel -or $env:NEW_TUNNEL -eq '1') {
+    try {
+        $managedTunnels = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -eq $CloudflaredPath -or $_.CommandLine -like '*127.0.0.1:7000*' }
+        foreach ($t in $managedTunnels) {
+            Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
 
 $DownloadUrl = "https://github.com/$Repo/releases/latest/download/$AssetName"
 $SumsUrl     = "https://github.com/$Repo/releases/latest/download/SHA256SUMS.txt"
@@ -298,57 +301,60 @@ function Read-TunnelUrl {
 }
 
 function Start-AndVerifyTunnel {
-    $attempts = @(
-        @{ Label = 'default'; Args = @('tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:$Port") },
-        @{ Label = 'http2/ipv4'; Args = @('tunnel', '--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2', '--url', "http://127.0.0.1:$Port") }
-    )
-    $lastUrl = $null
+    # Single tunnel attempt -- killing & recreating resets Cloudflare's trycloudflare.com DNS propagation timer.
+    # Always check Cloudflare DoH JSON FIRST before touching OS DNS so Windows/router never caches NXDOMAIN.
+    Remove-Item $TunnelLogPath, $TunnelErrPath -Force
+    if (-not $Quiet) {
+        Write-Host '[*] Starting Cloudflare HTTPS Tunnel (waiting for registration + DNS propagation)...' -ForegroundColor Cyan
+    }
+    $tProc = Start-Process -FilePath $CloudflaredPath `
+        -ArgumentList @('tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:$Port") `
+        -WorkingDirectory $InstallDir `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput $TunnelLogPath `
+        -RedirectStandardError $TunnelErrPath `
+        -PassThru
+
+    $tUrl = $null
+    $reg = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 500
+        if ($tProc.HasExited) { break }
+        $st = Read-TunnelLogState
+        if ($st.Url) { $tUrl = $st.Url }
+        if ($st.Registered) { $reg = $true }
+        if ($tUrl -and $reg) { break }
+    }
+    if (-not $tUrl) {
+        return @{ Url = $null; Verified = $false; DnsReady = $false }
+    }
+
+    $dnsReady = $false
     $verified = $false
-    foreach ($a in $attempts) {
-        $existing = @(Get-ManagedTunnelProcs)
-        foreach ($p in $existing) { Stop-Process -Id $p.ProcessId -Force }
-        Start-Sleep -Milliseconds 300
-        Remove-Item $TunnelLogPath, $TunnelErrPath -Force
-        if (-not $Quiet) {
-            if ($a.Label -eq 'default') {
-                Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5-15s, verifying DNS)...' -ForegroundColor Cyan
-            } else {
-                Write-Host '[*] Retrying Cloudflare Quick Tunnel with IPv4 + HTTP/2...' -ForegroundColor Yellow
-            }
-        }
-        $tProc = Start-Process -FilePath $CloudflaredPath `
-            -ArgumentList $a.Args `
-            -WorkingDirectory $InstallDir `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $TunnelLogPath `
-            -RedirectStandardError $TunnelErrPath `
-            -PassThru
-        $tUrl = $null
-        $reg = $false
-        for ($i = 0; $i -lt 36; $i++) {
-            Start-Sleep -Milliseconds 500
-            if ($tProc.HasExited) { break }
-            $st = Read-TunnelLogState
-            if ($st.Url) { $tUrl = $st.Url }
-            if ($st.Registered) { $reg = $true }
-            if ($tUrl -and $reg) { break }
-        }
-        if (-not $tUrl) { continue }
-        $lastUrl = $tUrl
-        for ($w = 0; $w -lt 8; $w++) {
+    for ($w = 0; $w -lt 10; $w++) {
+        if ($tProc.HasExited) { break }
+        if (Test-TunnelDnsReady $tUrl) {
+            $dnsReady = $true
+            # Flush local negative cache once authoritative DoH confirms the A record exists
+            & ipconfig.exe /flushdns >$null 2>&1
             if (Test-UrlHealthy "$tUrl$BasePrefix/health") {
                 $verified = $true
                 break
             }
-            if ((Test-TunnelDnsReady $tUrl) -and (Test-UrlHealthy "$tUrl$BasePrefix/health")) {
-                $verified = $true
-                break
+            if (Get-Command curl.exe) {
+                $null = & curl.exe -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 4 "$tUrl$BasePrefix/health" 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $verified = $true
+                    break
+                }
             }
-            Start-Sleep -Seconds 2
         }
-        if ($verified) { break }
+        if (-not $Quiet -and $w -in @(2, 5, 8)) {
+            Write-Host "    Still waiting for Cloudflare DNS to publish $tUrl..." -ForegroundColor DarkGray
+        }
+        Start-Sleep -Seconds 3
     }
-    return @{ Url = $lastUrl; Verified = $verified }
+    return @{ Url = $tUrl; Verified = $verified; DnsReady = $dnsReady }
 }
 
 function Set-DotEnvValue([string]$Key, [string]$Value) {
@@ -421,14 +427,18 @@ function Start-Managed {
             $tunnelVerified = $res.Verified
         } else {
             $tunnelUrl = Read-TunnelUrl
-            if ($tunnelUrl) {
+            if ($tunnelUrl -and (Test-TunnelDnsReady $tunnelUrl)) {
                 $tunnelVerified = (Test-UrlHealthy "$tunnelUrl$BasePrefix/health")
+                if (-not $tunnelVerified -and (Get-Command curl.exe)) {
+                    $null = & curl.exe -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 4 "$tunnelUrl$BasePrefix/health" 2>$null
+                    $tunnelVerified = ($LASTEXITCODE -eq 0)
+                }
             }
         }
     }
 
     $LocalManifest = "$LocalBase/manifest.json"
-    if ($tunnelUrl -and $tunnelVerified) {
+    if ($tunnelUrl) {
         Set-Content -Path $UrlFilePath -Value "$tunnelUrl$BasePrefix/manifest.json" -Encoding UTF8
     } else {
         Set-Content -Path $UrlFilePath -Value $LocalManifest -Encoding UTF8
@@ -466,10 +476,11 @@ function Show-Summary {
         Write-Host ''
     } elseif ($TunnelUrl -and -not $TunnelVerified) {
         Write-Host ''
-        Write-Host " [!] Cloudflare Quick Tunnel DNS not reachable yet (trycloudflare.com NXDOMAIN/lag):" -ForegroundColor Yellow
+        Write-Host ' [!] Cloudflare Quick Tunnel registered, waiting for trycloudflare.com DNS (~2-5 min):' -ForegroundColor Yellow
         Write-Host "     $TunnelUrl$BasePrefix/manifest.json" -ForegroundColor DarkGray
-        Write-Host '     Wait ~1-2 min & run: ipconfig /flushdns   OR retry with: addon restart' -ForegroundColor Yellow
-        Write-Host '     For a permanent reliable HTTPS URL, use Tailscale Funnel (see README).' -ForegroundColor Gray
+        Write-Host '     Keep this tunnel running (do NOT run addon restart, which resets the DNS timer!).' -ForegroundColor Yellow
+        Write-Host '     Check in ~2 min with: addon status   (then run: ipconfig /flushdns if browser still fails)' -ForegroundColor Gray
+        Write-Host '     For instant permanent HTTPS without trycloudflare.com lag, use Tailscale Funnel (README).' -ForegroundColor Gray
         Write-Host ''
     } elseif ($EnableTunnel -and $Action -ne 'status' -and $Action -ne 'url') {
         Write-Host " [!] Tunnel URL not ready yet. Check: $TunnelErrPath" -ForegroundColor Yellow
@@ -503,7 +514,14 @@ switch ($Action) {
     { $_ -in @('status', 'url') } {
         $healthy = Test-AddonHealthy
         $tUrl = if ($EnableTunnel -and @(Get-ManagedTunnelProcs).Count -gt 0) { Read-TunnelUrl } else { $null }
-        $tVer = if ($tUrl) { Test-UrlHealthy "$tUrl$BasePrefix/health" } else { $false }
+        $tVer = $false
+        if ($tUrl -and (Test-TunnelDnsReady $tUrl)) {
+            $tVer = Test-UrlHealthy "$tUrl$BasePrefix/health"
+            if (-not $tVer -and (Get-Command curl.exe)) {
+                $null = & curl.exe -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 4 "$tUrl$BasePrefix/health" 2>$null
+                $tVer = ($LASTEXITCODE -eq 0)
+            }
+        }
         Show-Summary -AddonHealthy $healthy -TunnelUrl $tUrl -TunnelVerified $tVer -ManagedAddon @(Get-ManagedAddonProcs) -ForeignAddon @(Get-ForeignAddonProcs)
     }
     'fast' {

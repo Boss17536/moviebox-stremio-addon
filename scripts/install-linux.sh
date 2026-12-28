@@ -47,12 +47,14 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "[*] Stopping running systemd user service..."
     systemctl --user stop "${SERVICE_NAME}"
   fi
-  if systemctl --user is-active --quiet "${TUNNEL_SERVICE_NAME}" 2>/dev/null; then
-    systemctl --user stop "${TUNNEL_SERVICE_NAME}"
-  fi
 fi
 pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
-pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:" 2>/dev/null || true
+if [ "${ENABLE_TUNNEL}" = "0" ] || [ "${NEW_TUNNEL:-0}" = "1" ]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "${TUNNEL_SERVICE_NAME}" 2>/dev/null; then
+    systemctl --user stop "${TUNNEL_SERVICE_NAME}"
+  fi
+  pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:" 2>/dev/null || true
+fi
 
 echo "[*] Downloading latest Linux (${HOST_ARCH}) musl release from ${DOWNLOAD_URL}..."
 curl -fSL --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${ASSET}"
@@ -290,14 +292,26 @@ stop_all() {
   pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:${PORT}" 2>/dev/null || true
 }
 
+tunnel_dns_ready() {
+  local host
+  host="$(echo "$1" | sed -E 's|^https?://([^/]+).*|\1|')"
+  local resp
+  resp="$(curl -fsS --max-time 4 -H "Accept: application/dns-json" \
+    "https://cloudflare-dns.com/dns-query?name=${host}&type=A" 2>/dev/null || true)"
+  echo "${resp}" | grep -q '"Status":0' && echo "${resp}" | grep -q '"Answer"'
+}
+
 show_summary() {
   local healthy="Not responding (run: addon logs)"
   if is_healthy; then healthy="Running"; fi
   local turl="" tver=0
   if [ -n "${CF_CMD}" ] && tunnel_running; then
     turl="$(read_tunnel_url)"
-    if [ -n "${turl}" ] && curl -fsS --max-time 4 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1; then
-      tver=1
+    if [ -n "${turl}" ] && tunnel_dns_ready "${turl}"; then
+      if curl -fsS --max-time 4 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1 \
+        || curl -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 4 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1; then
+        tver=1
+      fi
     fi
   fi
   local lan_ip
@@ -314,9 +328,10 @@ show_summary() {
     echo ""
   elif [ -n "${turl}" ]; then
     echo ""
-    echo " [!] Cloudflare Quick Tunnel DNS not reachable yet (trycloudflare.com NXDOMAIN/lag):"
+    echo " [!] Cloudflare Quick Tunnel registered, waiting for trycloudflare.com DNS (~2-5 min):"
     echo "     ${turl}${BASE_PREFIX}/manifest.json"
-    echo "     Wait ~1-2 min or run: addon restart (or use Tailscale Funnel for a permanent URL)"
+    echo "     Keep it running (do NOT run addon restart, which resets the DNS timer!)."
+    echo "     Check in ~2 min with: addon status   (or use Tailscale Funnel for instant HTTPS)"
     echo ""
   elif [ -n "${CF_CMD}" ] && ! tunnel_running; then
     echo " [!] Tunnel is stopped. Run: addon"
