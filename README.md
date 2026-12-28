@@ -117,7 +117,10 @@ It starts the server (and Cloudflare HTTPS tunnel, if enabled) when stopped, the
 
 All four one-click installers automatically download and start `cloudflared` to create a free, zero-account **`https://xxxx.trycloudflare.com/<YOUR_SECRET_KEY>/manifest.json`** URL. Because it uses real **HTTPS**, it works immediately in **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio** on any device—both on your home Wi-Fi and away from home.
 
-- **Note on Quick Tunnel DNS & restarts**: Brand-new free Cloudflare Quick Tunnel subdomains (`*.trycloudflare.com`) can take **2–5 minutes** for Cloudflare's DNS to propagate — keep the tunnel running (restarting resets the DNS timer) and check with `addon status`. Re-running the installer keeps your existing tunnel alive unless you set `NEW_TUNNEL=1`. For an **instant, permanent** HTTPS URL that never resets, use **Tailscale Funnel** below.
+> **Cloudflare link showing an error ("This site can't be reached" / DNS error)?**
+> Wait a few minutes without restarting — free `trycloudflare.com` links can occasionally take a bit to activate due to **Cloudflare server-side delays**. Run `addon status` after a few minutes to check when it goes live.
+
+- **Note on Quick Tunnel DNS & restarts**: Brand-new free Cloudflare Quick Tunnel subdomains (`*.trycloudflare.com`) can sometimes take **2–5+ minutes** for Cloudflare's DNS to activate — keep the tunnel running (restarting resets the timer). Re-running the installer keeps your existing tunnel alive unless you set `NEW_TUNNEL=1`. For an **instant, permanent** HTTPS URL that never resets, use **Tailscale Funnel** below.
 - **Home Wi-Fi / LAN (`http://<LAN-IP>:7000`)**: The server also binds to `0.0.0.0:7000` by default, which works directly in **Nuvio** and other native HTTP clients on your home Wi-Fi (Stremio requires `https://` for non-`127.0.0.1` hosts).
 - **Windows Firewall note**: If LAN HTTP clients on your Wi-Fi cannot reach port `7000`, run PowerShell as Administrator once:
   ```powershell
