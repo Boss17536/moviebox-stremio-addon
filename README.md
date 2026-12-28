@@ -12,7 +12,6 @@ An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `
 > This project is currently in **Beta** and still lacks customization options such as **audio selection**, **quality selection**, and other preferences. These and many more features are planned for upcoming updates.
 >
 > - **Slowness / Heavy Traffic:** Streams or lookups can occasionally be slow under heavy use. If you want maximum speed and control, you can **self-host** your own instance using the guide in [Boss17536/moviebox-stremio-addon](https://github.com/Boss17536/moviebox-stremio-addon).
-> - **First-Time Plugin Install:** If you are using the companion Nuvio plugin and it feels slow right after installing, **wait 2–3 minutes** and then try again.
 > - **More Coming Soon:** Stay tuned for upcoming updates — faster performance and new features are on the way.
 
 ## Demo (Real-Time Playback Speed)
