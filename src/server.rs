@@ -9,7 +9,7 @@ use crate::user_config::UserConfig;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::Router;
 use dashmap::DashMap;
@@ -18,8 +18,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
-
-const CONFIGURE_HTML: &str = include_str!("configure.html");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -136,8 +134,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         // Public routes (strictly gated on PUBLIC_MODE=true; 404 in private mode)
         .route("/", get(public_root))
-        .route("/configure", get(public_configure))
-        .route("/c/{cfg}/configure", get(public_configure_with_cfg))
         .route("/manifest.json", get(public_manifest))
         .route("/c/{cfg}/manifest.json", get(public_manifest_with_cfg))
         .route("/stream/{media_type}/{id}", get(public_streams))
@@ -165,8 +161,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/health", get(public_health))
         // Private authenticated routes (require valid SECRET_KEY)
-        .route("/{secret}/configure", get(private_configure))
-        .route("/{secret}/c/{cfg}/configure", get(private_configure_with_cfg))
         .route("/{secret}/manifest.json", get(get_manifest))
         .route("/{secret}/c/{cfg}/manifest.json", get(get_manifest_with_cfg))
         .route("/{secret}/stream/{media_type}/{id}", get(get_streams))
@@ -297,14 +291,14 @@ fn manifest_response(public_mode: bool) -> Response {
         id: "org.personal.moviebox.stremio".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         name: name.to_string(),
-        description: "⚡ Ultra-Fast Rust Stremio & Nuvio Addon | Configurable Audio, Quality & Providers | Netflix Auto-Failover (bingeGroup) | Auto-Healing Domains"
+        description: "⚡ Ultra-Fast Rust Stremio & Nuvio Addon | Netflix Auto-Failover (bingeGroup) | Auto-Healing Domains"
             .to_string(),
         resources: vec!["stream".to_string(), "subtitles".to_string()],
         types: vec!["movie".to_string(), "series".to_string()],
         id_prefixes: vec!["tt".to_string()],
         catalogs: vec![],
         behavior_hints: serde_json::json!({
-            "configurable": true,
+            "configurable": false,
             "configurationRequired": false
         }),
     };
@@ -320,21 +314,7 @@ fn manifest_response(public_mode: bool) -> Response {
 
 async fn public_root(State(state): State<Arc<AppState>>) -> Result<Response, StatusCode> {
     require_public_mode(&state)?;
-    Ok(Redirect::temporary("/configure").into_response())
-}
-
-async fn public_configure(State(state): State<Arc<AppState>>) -> Result<Response, StatusCode> {
-    require_public_mode(&state)?;
-    Ok(Html(CONFIGURE_HTML).into_response())
-}
-
-async fn public_configure_with_cfg(
-    State(state): State<Arc<AppState>>,
-    Path(cfg_raw): Path<String>,
-) -> Result<Response, StatusCode> {
-    require_public_mode(&state)?;
-    let _ = parse_user_cfg(&cfg_raw)?;
-    Ok(Html(CONFIGURE_HTML).into_response())
+    Ok(manifest_response(true))
 }
 
 async fn public_manifest(State(state): State<Arc<AppState>>) -> Result<Response, StatusCode> {
@@ -439,23 +419,6 @@ async fn public_health(State(state): State<Arc<AppState>>) -> Result<Response, S
 }
 
 // --- Private Authenticated Handlers ---
-
-async fn private_configure(
-    State(state): State<Arc<AppState>>,
-    Path(secret): Path<String>,
-) -> Result<Response, StatusCode> {
-    verify_secret_path(&secret, &state)?;
-    Ok(Html(CONFIGURE_HTML).into_response())
-}
-
-async fn private_configure_with_cfg(
-    State(state): State<Arc<AppState>>,
-    Path((secret, cfg_raw)): Path<(String, String)>,
-) -> Result<Response, StatusCode> {
-    verify_secret_path(&secret, &state)?;
-    let _ = parse_user_cfg(&cfg_raw)?;
-    Ok(Html(CONFIGURE_HTML).into_response())
-}
 
 async fn get_manifest(
     State(state): State<Arc<AppState>>,

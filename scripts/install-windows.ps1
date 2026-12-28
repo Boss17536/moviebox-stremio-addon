@@ -246,29 +246,109 @@ function Get-ManagedTunnelProcs {
         }
 }
 
-function Test-AddonHealthy {
+function Test-UrlHealthy([string]$Url) {
+    if (-not $Url) { return $false }
     if (Get-Command curl.exe) {
-        $null = & curl.exe -fsS --max-time 2 $HealthUrl 2>$null
+        $null = & curl.exe -fsS --max-time 4 $Url 2>$null
         return ($LASTEXITCODE -eq 0)
     }
     try {
-        $r = Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing
+        $r = Invoke-WebRequest -Uri $Url -TimeoutSec 4 -UseBasicParsing
         return ($r.StatusCode -eq 200)
     } catch {
         return $false
     }
 }
 
-function Read-TunnelUrl {
+function Test-AddonHealthy {
+    return (Test-UrlHealthy $HealthUrl)
+}
+
+function Test-TunnelDnsReady([string]$TunnelUrl) {
+    if (-not $TunnelUrl) { return $false }
+    try {
+        $u = [Uri]$TunnelUrl
+        $q = "https://cloudflare-dns.com/dns-query?name=$($u.Host)&type=A"
+        $resp = Invoke-RestMethod -Uri $q -Headers @{ Accept = 'application/dns-json' } -TimeoutSec 4
+        return ($resp.Status -eq 0 -and $resp.Answer -and $resp.Answer.Count -gt 0)
+    } catch {
+        return $false
+    }
+}
+
+function Read-TunnelLogState {
+    $url = $null
+    $registered = $false
     foreach ($f in @($TunnelErrPath, $TunnelLogPath)) {
         if (Test-Path $f) {
             $content = Get-Content -Path $f -Raw
-            if ($content -match '(https://[a-z0-9-]+\.trycloudflare\.com)') {
-                return $Matches[1]
+            if (-not $url -and $content -match '(https://[a-z0-9-]+\.trycloudflare\.com)') {
+                $url = $Matches[1]
+            }
+            if ($content -match 'Registered tunnel connection') {
+                $registered = $true
             }
         }
     }
-    return $null
+    return @{ Url = $url; Registered = $registered }
+}
+
+function Read-TunnelUrl {
+    return (Read-TunnelLogState).Url
+}
+
+function Start-AndVerifyTunnel {
+    $attempts = @(
+        @{ Label = 'default'; Args = @('tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:$Port") },
+        @{ Label = 'http2/ipv4'; Args = @('tunnel', '--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2', '--url', "http://127.0.0.1:$Port") }
+    )
+    $lastUrl = $null
+    $verified = $false
+    foreach ($a in $attempts) {
+        $existing = @(Get-ManagedTunnelProcs)
+        foreach ($p in $existing) { Stop-Process -Id $p.ProcessId -Force }
+        Start-Sleep -Milliseconds 300
+        Remove-Item $TunnelLogPath, $TunnelErrPath -Force
+        if (-not $Quiet) {
+            if ($a.Label -eq 'default') {
+                Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5-15s, verifying DNS)...' -ForegroundColor Cyan
+            } else {
+                Write-Host '[*] Retrying Cloudflare Quick Tunnel with IPv4 + HTTP/2...' -ForegroundColor Yellow
+            }
+        }
+        $tProc = Start-Process -FilePath $CloudflaredPath `
+            -ArgumentList $a.Args `
+            -WorkingDirectory $InstallDir `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $TunnelLogPath `
+            -RedirectStandardError $TunnelErrPath `
+            -PassThru
+        $tUrl = $null
+        $reg = $false
+        for ($i = 0; $i -lt 36; $i++) {
+            Start-Sleep -Milliseconds 500
+            if ($tProc.HasExited) { break }
+            $st = Read-TunnelLogState
+            if ($st.Url) { $tUrl = $st.Url }
+            if ($st.Registered) { $reg = $true }
+            if ($tUrl -and $reg) { break }
+        }
+        if (-not $tUrl) { continue }
+        $lastUrl = $tUrl
+        for ($w = 0; $w -lt 8; $w++) {
+            if (Test-UrlHealthy "$tUrl$BasePrefix/health") {
+                $verified = $true
+                break
+            }
+            if ((Test-TunnelDnsReady $tUrl) -and (Test-UrlHealthy "$tUrl$BasePrefix/health")) {
+                $verified = $true
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        if ($verified) { break }
+    }
+    return @{ Url = $lastUrl; Verified = $verified }
 }
 
 function Set-DotEnvValue([string]$Key, [string]$Value) {
@@ -332,43 +412,35 @@ function Start-Managed {
     }
 
     $tunnelUrl = $null
+    $tunnelVerified = $false
     if ($EnableTunnel) {
         $managedTunnel = @(Get-ManagedTunnelProcs)
         if ($managedTunnel.Count -eq 0) {
-            Remove-Item $TunnelLogPath, $TunnelErrPath -Force
-            if (-not $Quiet) { Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)...' -ForegroundColor Cyan }
-            $tProc = Start-Process -FilePath $CloudflaredPath `
-                -ArgumentList @('tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:$Port") `
-                -WorkingDirectory $InstallDir `
-                -WindowStyle Hidden `
-                -RedirectStandardOutput $TunnelLogPath `
-                -RedirectStandardError $TunnelErrPath `
-                -PassThru
-            for ($i = 0; $i -lt 40; $i++) {
-                Start-Sleep -Milliseconds 500
-                if ($tProc.HasExited) { break }
-                $tunnelUrl = Read-TunnelUrl
-                if ($tunnelUrl) { break }
-            }
+            $res = Start-AndVerifyTunnel
+            $tunnelUrl = $res.Url
+            $tunnelVerified = $res.Verified
         } else {
             $tunnelUrl = Read-TunnelUrl
+            if ($tunnelUrl) {
+                $tunnelVerified = (Test-UrlHealthy "$tunnelUrl$BasePrefix/health")
+            }
         }
     }
 
     $LocalManifest = "$LocalBase/manifest.json"
-    if ($tunnelUrl) {
+    if ($tunnelUrl -and $tunnelVerified) {
         Set-Content -Path $UrlFilePath -Value "$tunnelUrl$BasePrefix/manifest.json" -Encoding UTF8
     } else {
         Set-Content -Path $UrlFilePath -Value $LocalManifest -Encoding UTF8
     }
 
     if (-not $Quiet) {
-        Show-Summary -AddonHealthy $addonHealthy -TunnelUrl $tunnelUrl -ManagedAddon $managedAddon -ForeignAddon $foreign
+        Show-Summary -AddonHealthy $addonHealthy -TunnelUrl $tunnelUrl -TunnelVerified $tunnelVerified -ManagedAddon $managedAddon -ForeignAddon $foreign
     }
 }
 
 function Show-Summary {
-    param($AddonHealthy, $TunnelUrl, $ManagedAddon, $ForeignAddon)
+    param($AddonHealthy, $TunnelUrl, $TunnelVerified, $ManagedAddon, $ForeignAddon)
     $LanIp = Get-LanIPv4
     $tProcs = @(Get-ManagedTunnelProcs)
     $statusText = if ($AddonHealthy) { 'Running' } else { 'Not responding (check addon logs)' }
@@ -385,13 +457,19 @@ function Show-Summary {
     Write-Host '============================================================' -ForegroundColor $color
     Write-Host " MovieBox Stremio Addon: $statusText ($pidText, ${BindAddr}:$Port)" -ForegroundColor $color
     Write-Host " Mode: ULTRA_FAST_MODE=$($UltraFast.ToString().ToLowerInvariant()) | DIRECT_LINK_MODE=$($DirectMode.ToString().ToLowerInvariant()) | PUBLIC_MODE=$($PublicMode.ToString().ToLowerInvariant())" -ForegroundColor Gray
-    if ($TunnelUrl) {
+    if ($TunnelUrl -and $TunnelVerified) {
         $tPidStr = if ($tProcs.Count -gt 0) { "Tunnel PID $($tProcs[0].ProcessId)" } else { 'Tunnel active' }
         Write-Host ''
-        Write-Host ' [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
+        Write-Host ' [BEST] Universal HTTPS URL (Verified OK - Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
         Write-Host "   $TunnelUrl$BasePrefix/manifest.json" -ForegroundColor White
-        Write-Host "   Configure UI: $TunnelUrl$BasePrefix/configure" -ForegroundColor Gray
         Write-Host "   ($tPidStr - free Quick Tunnel URL resets on reboot)" -ForegroundColor DarkGray
+        Write-Host ''
+    } elseif ($TunnelUrl -and -not $TunnelVerified) {
+        Write-Host ''
+        Write-Host " [!] Cloudflare Quick Tunnel DNS not reachable yet (trycloudflare.com NXDOMAIN/lag):" -ForegroundColor Yellow
+        Write-Host "     $TunnelUrl$BasePrefix/manifest.json" -ForegroundColor DarkGray
+        Write-Host '     Wait ~1-2 min & run: ipconfig /flushdns   OR retry with: addon restart' -ForegroundColor Yellow
+        Write-Host '     For a permanent reliable HTTPS URL, use Tailscale Funnel (see README).' -ForegroundColor Gray
         Write-Host ''
     } elseif ($EnableTunnel -and $Action -ne 'status' -and $Action -ne 'url') {
         Write-Host " [!] Tunnel URL not ready yet. Check: $TunnelErrPath" -ForegroundColor Yellow
@@ -399,7 +477,6 @@ function Show-Summary {
         Write-Host ' [!] Tunnel is stopped. Run: addon' -ForegroundColor Yellow
     }
     Write-Host " This PC URL (Stremio/Nuvio) : $LocalBase/manifest.json" -ForegroundColor White
-    Write-Host " Configure UI                : $LocalBase/configure" -ForegroundColor Gray
     if ($LanIp -and $BindAddr -eq '0.0.0.0') {
         Write-Host " Home Wi-Fi LAN (Nuvio/HTTP) : http://${LanIp}:${Port}$BasePrefix/manifest.json" -ForegroundColor Gray
     }
@@ -426,7 +503,8 @@ switch ($Action) {
     { $_ -in @('status', 'url') } {
         $healthy = Test-AddonHealthy
         $tUrl = if ($EnableTunnel -and @(Get-ManagedTunnelProcs).Count -gt 0) { Read-TunnelUrl } else { $null }
-        Show-Summary -AddonHealthy $healthy -TunnelUrl $tUrl -ManagedAddon @(Get-ManagedAddonProcs) -ForeignAddon @(Get-ForeignAddonProcs)
+        $tVer = if ($tUrl) { Test-UrlHealthy "$tUrl$BasePrefix/health" } else { $false }
+        Show-Summary -AddonHealthy $healthy -TunnelUrl $tUrl -TunnelVerified $tVer -ManagedAddon @(Get-ManagedAddonProcs) -ForeignAddon @(Get-ForeignAddonProcs)
     }
     'fast' {
         $next = -not $UltraFast

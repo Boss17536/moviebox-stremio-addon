@@ -1,0 +1,57 @@
+name: macOS Release Assets
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BINARY_NAME: moviebox-stremio-addon
+
+jobs:
+  build-macos:
+    name: Build & Attach macOS Binaries (arm64 + x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-dual
+
+      - name: Build macOS binaries (arm64 + x86_64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin --bin ${{ env.BINARY_NAME }}
+          cargo build --release --target x86_64-apple-darwin --bin ${{ env.BINARY_NAME }}
+
+      - name: Package macOS assets
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${BINARY_NAME}-macos-arm64.tar.gz" \
+              -C "target/aarch64-apple-darwin/release" "${BINARY_NAME}"
+          tar -czf "dist/${BINARY_NAME}-macos-x86_64.tar.gz" \
+              -C "target/x86_64-apple-darwin/release" "${BINARY_NAME}"
+          ls -lh dist/
+
+      - name: Upload macOS assets to tag release (if tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          for _ in $(seq 1 20); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber
+              break
+            fi
+            sleep 15
+          done

@@ -2805,7 +2805,7 @@ async fn public_mode_hard_403_on_proxy_stripped_health_and_rate_limit() {
     assert!(h_json.get("movieboxHosts").is_none());
     assert!(h_json.get("providers").is_none());
 
-    // 3. /configure serves HTML UI
+    // 3. /configure web UI is removed (returns 404)
     let c_resp = app
         .clone()
         .oneshot(
@@ -2817,7 +2817,7 @@ async fn public_mode_hard_403_on_proxy_stripped_health_and_rate_limit() {
         )
         .await
         .unwrap();
-    assert_eq!(c_resp.status(), StatusCode::OK);
+    assert_eq!(c_resp.status(), StatusCode::NOT_FOUND);
 
     // 4. Disallowed field in /c/{cfg}/manifest.json returns 400
     let bad_cfg = URL_SAFE_NO_PAD.encode(r#"{"evil":"http://127.0.0.1"}"#);

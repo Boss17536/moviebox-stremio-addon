@@ -98,7 +98,7 @@ addon          # brings both back up cleanly with fresh URLs
 addon logs     # inspect recent server/tunnel logs
 ```
 
-It starts the server (and Cloudflare HTTPS tunnel, if enabled) when stopped, then prints your **Universal HTTPS URL**, **Configure UI**, **Local/LAN URLs**, and **Health Check**.
+It starts the server (and Cloudflare HTTPS tunnel, if enabled) when stopped, then prints your **Universal HTTPS URL**, **Local/LAN URLs**, and **Health Check**.
 
 | Command | What it does |
 | :--- | :--- |

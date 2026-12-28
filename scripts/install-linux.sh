@@ -293,9 +293,12 @@ stop_all() {
 show_summary() {
   local healthy="Not responding (run: addon logs)"
   if is_healthy; then healthy="Running"; fi
-  local turl=""
+  local turl="" tver=0
   if [ -n "${CF_CMD}" ] && tunnel_running; then
     turl="$(read_tunnel_url)"
+    if [ -n "${turl}" ] && curl -fsS --max-time 4 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1; then
+      tver=1
+    fi
   fi
   local lan_ip
   lan_ip="$(detect_lan_ip)"
@@ -303,12 +306,17 @@ show_summary() {
   echo "============================================================"
   echo " MovieBox Stremio Addon: ${healthy} (${BIND_ADDR}:${PORT})"
   echo " Mode: ULTRA_FAST_MODE=${ULTRA_FAST} | DIRECT_LINK_MODE=${DIRECT_MODE} | PUBLIC_MODE=${PUBLIC_MODE}"
-  if [ -n "${turl}" ]; then
+  if [ -n "${turl}" ] && [ "${tver}" = "1" ]; then
     echo ""
-    echo " [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):"
+    echo " [BEST] Universal HTTPS URL (Verified OK - Stremio & Nuvio on PC, Phone, TV):"
     echo "   ${turl}${BASE_PREFIX}/manifest.json"
-    echo "   Configure UI: ${turl}${BASE_PREFIX}/configure"
     echo "   (Free Quick Tunnel URL resets on reboot)"
+    echo ""
+  elif [ -n "${turl}" ]; then
+    echo ""
+    echo " [!] Cloudflare Quick Tunnel DNS not reachable yet (trycloudflare.com NXDOMAIN/lag):"
+    echo "     ${turl}${BASE_PREFIX}/manifest.json"
+    echo "     Wait ~1-2 min or run: addon restart (or use Tailscale Funnel for a permanent URL)"
     echo ""
   elif [ -n "${CF_CMD}" ] && ! tunnel_running; then
     echo " [!] Tunnel is stopped. Run: addon"
@@ -316,7 +324,6 @@ show_summary() {
     echo " [!] Tunnel URL not ready yet. Check: ${TUNNEL_LOG}"
   fi
   echo " This Machine URL (Stremio/Nuvio) : ${LOCAL_BASE}/manifest.json"
-  echo " Configure UI                     : ${LOCAL_BASE}/configure"
   if [ -n "${lan_ip}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
     echo " Home Wi-Fi LAN (Nuvio/HTTP)      : http://${lan_ip}:${PORT}${BASE_PREFIX}/manifest.json"
   fi
