@@ -22,7 +22,7 @@ An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `
 
 ## Features
 
-- **One-Command Install + Auto HTTPS Tunnel**: Automatically downloads the prebuilt native binary and `cloudflared`, generates a private 64-character `SECRET_KEY`, and prints a ready-to-paste `https://` manifest URL that works on **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio**.
+- **One-Command Install + Auto HTTPS Tunnel**: Automatically downloads the prebuilt native binary and `cloudflared`, generates a private 64-character `SECRET_KEY`, installs the **`addon`** terminal command, and prints a ready-to-paste `https://` manifest URL that works on **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio**.
 - **Sub-Second Lookups & Stale-While-Revalidate (SWR)**: Lock-free in-memory `DashMap` RAM cache backed by SQLite, request coalescing, and automatic next-episode prewarming so binge-watching resolves in milliseconds.
 - **Netflix-Style Auto-Failover (`bingeGroup`)**: Emits consistent `behaviorHints.bingeGroup` identifiers and multi-mirror CDN candidates so Stremio automatically falls over to the next stream if a host errors out.
 - **Auto-Healing Domains**: Optional `REMOTE_CONFIG_URL` polls a JSON config at startup and every 12 hours to refresh upstream hosts without restarting your binary.
@@ -85,6 +85,32 @@ Set `-e DIRECT_LINK_MODE=true` for zero-egress cloud/VPS deployments. Print your
 
 ---
 
+## Daily Command: `addon` (Start Anytime & Show Links)
+
+After running the one-command installer once on **Windows (PowerShell / CMD)**, **Android (Termux)**, **Linux**, or **macOS**, you can type **`addon`** anytime if the server stops, after a reboot, or whenever you want your links again:
+
+```bash
+addon          # prints live links (starts server + tunnel if stopped)
+addon fast     # toggles ULTRA_FAST_MODE=true / false (keeps your HTTPS URL intact)
+addon status   # checks running state & links without restarting
+addon stop     # stops addon + tunnel
+addon          # brings both back up cleanly with fresh URLs
+addon logs     # inspect recent server/tunnel logs
+```
+
+It starts the server (and Cloudflare HTTPS tunnel, if enabled) when stopped, then prints your **Universal HTTPS URL**, **Configure UI**, **Local/LAN URLs**, and **Health Check**.
+
+| Command | What it does |
+| :--- | :--- |
+| `addon` *(or `addon start`)* | Starts the server + HTTPS tunnel (if not running) and prints your links |
+| `addon fast` | Toggles `ULTRA_FAST_MODE` (`true` = VidRock + Vidora Prism + MovySX only; run again for `false` = all active providers) and restarts only the addon server |
+| `addon status` *(or `addon url`)* | Shows whether the server/tunnel are running and prints current links |
+| `addon restart` | Cleanly restarts the server + tunnel (use after editing `.env`) |
+| `addon stop` | Stops the server and managed HTTPS tunnel |
+| `addon logs` | Prints the latest server and tunnel log lines |
+
+---
+
 ## Automatic HTTPS Tunnel, Home Wi-Fi (LAN) & Permanent URLs
 
 ### Built-In Cloudflare Quick Tunnel (Default — Works on Stremio & Nuvio Everywhere)
@@ -129,6 +155,7 @@ See [`.env.example`](.env.example) for all options. Key toggles:
 | `BIND_ADDR` | `0.0.0.0` | Bind interface (`0.0.0.0` for LAN + tunnel; set `127.0.0.1` for local-only) |
 | `PORT` | `7000` | HTTP listening port |
 | `DIRECT_LINK_MODE` | `false` | `false` = full local proxy; `true` = zero-egress direct CDN links only |
+| `ULTRA_FAST_MODE` | `false` | `false` = all active providers (4K/Remux/anime); `true` = only VidRock, Vidora Prism & MovySX |
 | `REMOTE_CONFIG_URL` | *(unset)* | Optional HTTPS JSON URL polled every 12h for auto-healing host lists |
 | `ANIWATCH_API_URLS` | *(unset)* | Comma-separated self-hosted `aniwatch-api` v2 URLs for 1080p HLS anime |
 

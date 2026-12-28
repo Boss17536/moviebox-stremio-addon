@@ -29,6 +29,8 @@ SERVICE_NAME="moviebox-stremio-addon.service"
 TUNNEL_SERVICE_NAME="moviebox-stremio-tunnel.service"
 SERVICE_DIR="${HOME}/.config/systemd/user"
 CLOUDFLARED_BIN="${INSTALL_DIR}/cloudflared"
+ADDON_SCRIPT="${INSTALL_DIR}/addon.sh"
+BIN_DIR="${HOME}/.local/bin"
 
 for cmd in curl tar; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -37,34 +39,7 @@ for cmd in curl tar; do
   fi
 done
 
-detect_lan_ip() {
-  local ip=""
-  if command -v ip >/dev/null 2>&1; then
-    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
-  fi
-  if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
-    ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  fi
-  echo "$ip"
-}
-
-wait_for_tunnel_url() {
-  local logfile="$1"
-  local url=""
-  for _ in $(seq 1 40); do
-    if [ -f "$logfile" ]; then
-      url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$logfile" 2>/dev/null | head -n1 || true)"
-      if [ -n "$url" ]; then
-        echo "$url"
-        return 0
-      fi
-    fi
-    sleep 0.5
-  done
-  return 1
-}
-
-mkdir -p "${INSTALL_DIR}/data"
+mkdir -p "${INSTALL_DIR}/data" "${BIN_DIR}"
 cd "${INSTALL_DIR}"
 
 if command -v systemctl >/dev/null 2>&1; then
@@ -77,7 +52,7 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
 fi
 pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
-pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000" 2>/dev/null || true
+pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:" 2>/dev/null || true
 
 echo "[*] Downloading latest Linux (${HOST_ARCH}) musl release from ${DOWNLOAD_URL}..."
 curl -fSL --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${ASSET}"
@@ -116,7 +91,6 @@ if [ -f "${INSTALL_DIR}/.env" ]; then
     sed -i 's/^BIND_ADDR=127\.0\.0\.1$/BIND_ADDR=0.0.0.0/' "${INSTALL_DIR}/.env"
     echo "[*] Updated BIND_ADDR to 0.0.0.0 for Home Wi-Fi / LAN access"
   fi
-  SECRET_KEY="$(grep -E '^SECRET_KEY=' "${INSTALL_DIR}/.env" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
 else
   if command -v openssl >/dev/null 2>&1; then
     SECRET_KEY="$(openssl rand -hex 32)"
@@ -128,6 +102,7 @@ SECRET_KEY=${SECRET_KEY}
 BIND_ADDR=${BIND_ADDR}
 PORT=7000
 DIRECT_LINK_MODE=false
+ULTRA_FAST_MODE=false
 SQLITE_PATH=./data/moviebox_addon.db
 RUST_LOG=info
 EOF
@@ -138,6 +113,7 @@ fi
 # Download cloudflared for automatic HTTPS tunnel if enabled
 CF_CMD=""
 if [ "${ENABLE_TUNNEL}" = "1" ]; then
+  rm -f "${INSTALL_DIR}/.no-tunnel"
   if [ -x "${CLOUDFLARED_BIN}" ] && [ "${UPDATE_TUNNEL:-0}" != "1" ]; then
     CF_CMD="${CLOUDFLARED_BIN}"
   elif command -v cloudflared >/dev/null 2>&1; then
@@ -160,6 +136,8 @@ if [ "${ENABLE_TUNNEL}" = "1" ]; then
       fi
     fi
   fi
+else
+  echo "disabled" > "${INSTALL_DIR}/.no-tunnel"
 fi
 
 INSTALL_SERVICE="${INSTALL_SYSTEMD:-}"
@@ -212,44 +190,254 @@ WantedBy=default.target
 EOF
   fi
   systemctl --user daemon-reload
-  systemctl --user enable --now "${SERVICE_NAME}"
-  echo "[*] Enabled systemd user service: ${SERVICE_NAME}"
-  if [ -n "${CF_CMD}" ]; then
-    systemctl --user enable --now "${TUNNEL_SERVICE_NAME}"
-    echo "[*] Enabled systemd user service: ${TUNNEL_SERVICE_NAME}"
+  systemctl --user enable "${SERVICE_NAME}"
+  [ -n "${CF_CMD}" ] && systemctl --user enable "${TUNNEL_SERVICE_NAME}"
+  echo "[*] Enabled systemd user service(s) (for headless boot without login: sudo loginctl enable-linger \"$USER\")"
+fi
+
+# Create reusable `addon` command
+cat > "${ADDON_SCRIPT}" <<'EOF'
+#!/usr/bin/env bash
+INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${INSTALL_DIR}/.env"
+SERVICE_NAME="moviebox-stremio-addon.service"
+TUNNEL_SERVICE_NAME="moviebox-stremio-tunnel.service"
+SERVICE_DIR="${HOME}/.config/systemd/user"
+TUNNEL_LOG="${INSTALL_DIR}/tunnel.log"
+ADDON_LOG="${INSTALL_DIR}/addon.log"
+URL_FILE="${INSTALL_DIR}/current-url.txt"
+
+read_env() {
+  grep -E "(^|[^A-Za-z0-9_])$1=" "${ENV_FILE}" 2>/dev/null | tail -n1 | sed "s/.*$1=//" | tr -d '\r"'\'' ' || true
+}
+set_env() {
+  local key="$1" val="$2" tmp="${ENV_FILE}.tmp"
+  if [ ! -f "${ENV_FILE}" ]; then
+    printf '%s=%s\n' "${key}" "${val}" > "${ENV_FILE}"
+    chmod 600 "${ENV_FILE}" 2>/dev/null || true
+    return
   fi
-  echo "    (For headless VPS boot without login, run: sudo loginctl enable-linger \"$USER\")"
-else
-  echo "[*] Starting moviebox-stremio-addon in the background..."
-  nohup "${INSTALL_DIR}/moviebox-stremio-addon" >> "${INSTALL_DIR}/addon.log" 2>&1 &
-  if [ -n "${CF_CMD}" ]; then
-    echo "[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)..."
-    nohup "${CF_CMD}" tunnel --no-autoupdate --url http://127.0.0.1:7000 > "${TUNNEL_LOG}" 2>&1 &
+  awk -v k="${key}" -v v="${val}" '
+    BEGIN { found=0 }
+    {
+      line=$0; sub(/\r$/, "", line)
+      if (match(line, "^" k "=")) { print k "=" v; found=1 }
+      else { print $0 }
+    }
+    END { if (!found) print k "=" v }
+  ' "${ENV_FILE}" > "${tmp}" && mv "${tmp}" "${ENV_FILE}"
+  chmod 600 "${ENV_FILE}" 2>/dev/null || true
+}
+is_true() {
+  case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+detect_lan_ip() {
+  local ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+  fi
+  if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  fi
+  echo "$ip"
+}
+read_tunnel_url() {
+  if [ -f "${TUNNEL_LOG}" ]; then
+    grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "${TUNNEL_LOG}" 2>/dev/null | head -n1 || true
+  fi
+}
+
+SECRET_KEY="$(read_env SECRET_KEY)"
+PORT="$(read_env PORT)"; PORT="${PORT:-7000}"
+BIND_ADDR="$(read_env BIND_ADDR)"; BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
+PUBLIC_MODE_RAW="$(read_env PUBLIC_MODE)"
+DIRECT_MODE_RAW="$(read_env DIRECT_LINK_MODE)"
+ULTRA_FAST_RAW="$(read_env ULTRA_FAST_MODE)"
+PUBLIC_MODE=false; is_true "${PUBLIC_MODE_RAW}" && PUBLIC_MODE=true
+DIRECT_MODE=false; is_true "${DIRECT_MODE_RAW}" && DIRECT_MODE=true
+if [ "${PUBLIC_MODE}" = "true" ]; then DIRECT_MODE=true; fi
+ULTRA_FAST=false; is_true "${ULTRA_FAST_RAW}" && ULTRA_FAST=true
+BASE_PREFIX="/${SECRET_KEY}"
+if [ "${PUBLIC_MODE}" = "true" ]; then BASE_PREFIX=""; fi
+HEALTH_URL="http://127.0.0.1:${PORT}${BASE_PREFIX}/health"
+LOCAL_BASE="http://127.0.0.1:${PORT}${BASE_PREFIX}"
+
+CF_CMD=""
+if [ "${DISABLE_TUNNEL:-0}" != "1" ] && [ ! -f "${INSTALL_DIR}/.no-tunnel" ]; then
+  if [ -x "${INSTALL_DIR}/cloudflared" ]; then
+    CF_CMD="${INSTALL_DIR}/cloudflared"
+  elif command -v cloudflared >/dev/null 2>&1; then
+    CF_CMD="$(command -v cloudflared)"
   fi
 fi
 
-TUNNEL_URL=""
-if [ -n "${CF_CMD}" ]; then
-  TUNNEL_URL="$(wait_for_tunnel_url "${TUNNEL_LOG}" || true)"
-fi
+is_healthy() {
+  curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1
+}
+tunnel_running() {
+  pgrep -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:${PORT}" >/dev/null 2>&1
+}
 
-LAN_IP="$(detect_lan_ip)"
-echo ""
-echo "============================================================"
-if [ -n "${TUNNEL_URL}" ]; then
-  echo " [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):"
-  echo "   ${TUNNEL_URL}/${SECRET_KEY}/manifest.json"
-  echo "   (Free Quick Tunnel URL resets on reboot; re-run script or check ${TUNNEL_LOG})"
+stop_all() {
+  if command -v systemctl >/dev/null 2>&1; then
+    [ -f "${SERVICE_DIR}/${SERVICE_NAME}" ] && systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
+    [ -f "${SERVICE_DIR}/${TUNNEL_SERVICE_NAME}" ] && systemctl --user stop "${TUNNEL_SERVICE_NAME}" 2>/dev/null || true
+  fi
+  pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
+  pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:${PORT}" 2>/dev/null || true
+}
+
+show_summary() {
+  local healthy="Not responding (run: addon logs)"
+  if is_healthy; then healthy="Running"; fi
+  local turl=""
+  if [ -n "${CF_CMD}" ] && tunnel_running; then
+    turl="$(read_tunnel_url)"
+  fi
+  local lan_ip
+  lan_ip="$(detect_lan_ip)"
   echo ""
-elif [ "${ENABLE_TUNNEL}" = "1" ]; then
-  echo " [!] Tunnel URL not ready yet. Check: ${TUNNEL_LOG}"
+  echo "============================================================"
+  echo " MovieBox Stremio Addon: ${healthy} (${BIND_ADDR}:${PORT})"
+  echo " Mode: ULTRA_FAST_MODE=${ULTRA_FAST} | DIRECT_LINK_MODE=${DIRECT_MODE} | PUBLIC_MODE=${PUBLIC_MODE}"
+  if [ -n "${turl}" ]; then
+    echo ""
+    echo " [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):"
+    echo "   ${turl}${BASE_PREFIX}/manifest.json"
+    echo "   Configure UI: ${turl}${BASE_PREFIX}/configure"
+    echo "   (Free Quick Tunnel URL resets on reboot)"
+    echo ""
+  elif [ -n "${CF_CMD}" ] && ! tunnel_running; then
+    echo " [!] Tunnel is stopped. Run: addon"
+  elif [ -n "${CF_CMD}" ]; then
+    echo " [!] Tunnel URL not ready yet. Check: ${TUNNEL_LOG}"
+  fi
+  echo " This Machine URL (Stremio/Nuvio) : ${LOCAL_BASE}/manifest.json"
+  echo " Configure UI                     : ${LOCAL_BASE}/configure"
+  if [ -n "${lan_ip}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
+    echo " Home Wi-Fi LAN (Nuvio/HTTP)      : http://${lan_ip}:${PORT}${BASE_PREFIX}/manifest.json"
+  fi
+  echo " Health Check                     : ${HEALTH_URL}"
+  echo " Logs                             : ${ADDON_LOG}"
+  echo ""
+  echo " Commands: addon (start/links) | addon fast | addon restart | addon stop | addon status | addon logs"
+  if [ "${PUBLIC_MODE}" != "true" ]; then
+    echo " Privacy : Keep your manifest URL private (it contains your SECRET_KEY)."
+  fi
+  echo "============================================================"
+}
+
+do_start() {
+  if ! is_healthy; then
+    echo "[*] Starting MovieBox Stremio Addon..."
+    if [ -f "${SERVICE_DIR}/${SERVICE_NAME}" ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user start "${SERVICE_NAME}"
+    else
+      cd "${INSTALL_DIR}" && nohup "${INSTALL_DIR}/moviebox-stremio-addon" >> "${ADDON_LOG}" 2>&1 &
+    fi
+    for _ in $(seq 1 16); do
+      is_healthy && break
+      sleep 0.5
+    done
+  fi
+  if [ -n "${CF_CMD}" ] && ! tunnel_running; then
+    rm -f "${TUNNEL_LOG}"
+    echo "[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)..."
+    if [ -f "${SERVICE_DIR}/${TUNNEL_SERVICE_NAME}" ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user start "${TUNNEL_SERVICE_NAME}"
+    else
+      nohup "${CF_CMD}" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" > "${TUNNEL_LOG}" 2>&1 &
+    fi
+    for _ in $(seq 1 40); do
+      t="$(read_tunnel_url)"
+      if [ -n "${t}" ]; then
+        echo "${t}${BASE_PREFIX}/manifest.json" > "${URL_FILE}"
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+  show_summary
+}
+
+case "${1:-start}" in
+  start) do_start ;;
+  restart)
+    stop_all
+    sleep 0.5
+    do_start
+    ;;
+  stop)
+    stop_all
+    echo "[OK] Stopped MovieBox Stremio Addon and managed tunnel."
+    ;;
+  status|url)
+    show_summary
+    ;;
+  fast)
+    if [ "${ULTRA_FAST}" = "true" ]; then
+      ULTRA_FAST=false
+      set_env ULTRA_FAST_MODE false
+      echo "[*] ULTRA_FAST_MODE -> false -- OFF (all active providers)"
+    else
+      ULTRA_FAST=true
+      set_env ULTRA_FAST_MODE true
+      echo "[*] ULTRA_FAST_MODE -> true -- ON (VidRock + Vidora Prism + MovySX only)"
+    fi
+    # Restart only the addon server so the Cloudflare HTTPS URL stays intact
+    if [ -f "${SERVICE_DIR}/${SERVICE_NAME}" ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user restart "${SERVICE_NAME}"
+    else
+      pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
+      sleep 0.5
+      cd "${INSTALL_DIR}" && nohup "${INSTALL_DIR}/moviebox-stremio-addon" >> "${ADDON_LOG}" 2>&1 &
+    fi
+    for _ in $(seq 1 16); do
+      is_healthy && break
+      sleep 0.5
+    done
+    show_summary
+    ;;
+  logs)
+    if [ -f "${SERVICE_DIR}/${SERVICE_NAME}" ] && command -v journalctl >/dev/null 2>&1; then
+      journalctl --user -u "${SERVICE_NAME}" -n 40 --no-pager
+    else
+      tail -n 40 "${ADDON_LOG}" 2>/dev/null || echo "(empty)"
+    fi
+    if [ -s "${TUNNEL_LOG}" ]; then
+      echo "=== tunnel.log (${TUNNEL_LOG}) ==="
+      tail -n 20 "${TUNNEL_LOG}"
+    fi
+    ;;
+  *)
+    echo "Usage: addon [start|fast|restart|stop|status|url|logs]"
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "${ADDON_SCRIPT}"
+ln -sf "${ADDON_SCRIPT}" "${BIN_DIR}/addon"
+
+PATH_HINT=0
+case ":${PATH}:" in
+  *":${BIN_DIR}:"*) ;;
+  *)
+    PATH_HINT=1
+    for rc in "${HOME}/.bashrc" "${HOME}/.profile"; do
+      if [ -f "${rc}" ] && ! grep -q '# moviebox-addon-path' "${rc}" 2>/dev/null; then
+        printf '\n# moviebox-addon-path\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "${rc}"
+      fi
+    done
+    ;;
+esac
+
+bash "${ADDON_SCRIPT}" start
+echo ""
+echo " [TIP] Anytime the server stops or you need your links again, just type:  addon"
+if [ "${PATH_HINT}" = "1" ]; then
+  echo "       (Open a new terminal or run: export PATH=\"\$HOME/.local/bin:\$PATH\")"
 fi
-echo " This Machine URL (Stremio/Nuvio) : http://127.0.0.1:7000/${SECRET_KEY}/manifest.json"
-if [ -n "${LAN_IP}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
-  echo " Home Wi-Fi LAN (Nuvio/HTTP)      : http://${LAN_IP}:7000/${SECRET_KEY}/manifest.json"
-fi
-echo " Health Check                     : http://127.0.0.1:7000/${SECRET_KEY}/health"
-echo " Logs                             : ${INSTALL_DIR}/addon.log"
-echo " Privacy                          : Keep your manifest URL private (it contains your SECRET_KEY)."
-echo " Re-run this script anytime to update or get a fresh HTTPS URL."
-echo "============================================================"
+echo "       Re-run this script anytime to update to the latest version."

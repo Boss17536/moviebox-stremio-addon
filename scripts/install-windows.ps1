@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
   Zero-friction installer & updater for moviebox-stremio-addon on Windows (x64).
-  Binds to 0.0.0.0:7000 and starts a free Cloudflare Quick Tunnel (HTTPS) so any
-  Stremio or Nuvio device (PC, phone, TV) works immediately with zero account setup.
+  Binds to 0.0.0.0:7000, starts a free Cloudflare Quick Tunnel (HTTPS), and installs
+  the `addon` command into your User PATH so you can run `addon` anytime in PowerShell/CMD.
 .EXAMPLE
   irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
 #>
@@ -16,11 +16,10 @@ $AssetName       = 'moviebox-stremio-addon-windows-x86_64.exe'
 $BinPath         = Join-Path $InstallDir 'moviebox-stremio-addon.exe'
 $CloudflaredPath = Join-Path $InstallDir 'cloudflared.exe'
 $EnvPath         = Join-Path $InstallDir '.env'
-$LogPath         = Join-Path $InstallDir 'addon.log'
-$ErrLogPath      = Join-Path $InstallDir 'addon.err.log'
-$TunnelLogPath   = Join-Path $InstallDir 'tunnel.log'
-$TunnelErrPath   = Join-Path $InstallDir 'tunnel.err.log'
-$UrlFilePath     = Join-Path $InstallDir 'current-url.txt'
+$NoTunnelFlag    = Join-Path $InstallDir '.no-tunnel'
+$AddonPs1Path    = Join-Path $InstallDir 'addon.ps1'
+$BinShimDir      = Join-Path $InstallDir 'bin'
+$AddonCmdPath    = Join-Path $BinShimDir 'addon.cmd'
 $LauncherPath    = Join-Path $InstallDir 'start-addon.ps1'
 $StartupDir      = [Environment]::GetFolderPath('Startup')
 $StartupShortcut = Join-Path $StartupDir 'MovieBox Stremio Addon.lnk'
@@ -53,27 +52,9 @@ function Invoke-FileDownload {
     }
 }
 
-function Get-LanIPv4 {
-    try {
-        $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-            Sort-Object RouteMetric, InterfaceMetric |
-            Select-Object -First 1
-        if ($route) {
-            $ip = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
-                Select-Object -First 1 -ExpandProperty IPAddress
-            if ($ip) { return $ip }
-        }
-        $fallback = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
-            Select-Object -First 1 -ExpandProperty IPAddress
-        if ($fallback) { return $fallback }
-    } catch {}
-    return $null
-}
-
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir 'data') | Out-Null
+New-Item -ItemType Directory -Force -Path $BinShimDir | Out-Null
 
 # Stop any running addon instance so the binary can be replaced cleanly
 $running = Get-Process -Name 'moviebox-stremio-addon' -ErrorAction SilentlyContinue
@@ -130,8 +111,6 @@ if (Test-Path $EnvPath) {
         Set-Content -Path $EnvPath -Value $rawEnv -Encoding UTF8
         Write-Host '[*] Updated BIND_ADDR to 0.0.0.0 for Home Wi-Fi / LAN access' -ForegroundColor Cyan
     }
-    $secretLine = Select-String -Path $EnvPath -Pattern '^SECRET_KEY=' | Select-Object -First 1
-    $SecretKey = ($secretLine.Line -replace '^SECRET_KEY=', '').Trim().Trim('"').Trim("'")
 } else {
     $SecretKey = New-RandomHex64
     $envContent = @"
@@ -139,11 +118,28 @@ SECRET_KEY=$SecretKey
 BIND_ADDR=$BindAddr
 PORT=7000
 DIRECT_LINK_MODE=false
+ULTRA_FAST_MODE=false
 SQLITE_PATH=./data/moviebox_addon.db
 RUST_LOG=info
 "@
     Set-Content -Path $EnvPath -Value $envContent -Encoding UTF8
     Write-Host "[*] Created .env with a new 64-char SECRET_KEY at $EnvPath" -ForegroundColor Green
+}
+
+# Persist tunnel preference for the `addon` command
+if ($EnableTunnel) {
+    Remove-Item $NoTunnelFlag -Force -ErrorAction SilentlyContinue
+    $CfUrl = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
+    if (-not (Test-Path $CloudflaredPath) -or $env:UPDATE_TUNNEL -eq '1') {
+        Write-Host '[*] Downloading Cloudflare Tunnel (cloudflared) for universal HTTPS access...' -ForegroundColor Cyan
+        try {
+            Invoke-FileDownload -Url $CfUrl -Destination $CloudflaredPath
+        } catch {
+            Write-Host "[!] Could not download cloudflared ($($_.Exception.Message)). Continuing with local/LAN URLs only." -ForegroundColor Yellow
+        }
+    }
+} else {
+    Set-Content -Path $NoTunnelFlag -Value 'disabled' -Encoding ASCII
 }
 
 # Allow inbound TCP 7000 on Private (Home) networks if running elevated
@@ -159,111 +155,329 @@ if ($BindAddr -eq '0.0.0.0') {
     }
 }
 
-Write-Host '[*] Starting moviebox-stremio-addon in the background...' -ForegroundColor Cyan
-$proc = Start-Process -FilePath $BinPath `
-    -WorkingDirectory $InstallDir `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $LogPath `
-    -RedirectStandardError $ErrLogPath `
-    -PassThru
+# Write the reusable `addon` helper script (works from PowerShell, CMD, or Windows Terminal)
+$addonPs1Content = @'
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('start', 'stop', 'restart', 'status', 'url', 'logs', 'fast')]
+    [string]$Action = 'start',
+    [switch]$Quiet
+)
+$ErrorActionPreference = 'SilentlyContinue'
 
-Start-Sleep -Seconds 1
-if ($proc.HasExited) {
-    Write-Host "[!] Process exited early (code $($proc.ExitCode)). Check $ErrLogPath" -ForegroundColor Red
-    exit 1
+$InstallDir      = Split-Path -Parent $MyInvocation.MyCommand.Path
+$BinPath         = Join-Path $InstallDir 'moviebox-stremio-addon.exe'
+$CloudflaredPath = Join-Path $InstallDir 'cloudflared.exe'
+$EnvPath         = Join-Path $InstallDir '.env'
+$NoTunnelFlag    = Join-Path $InstallDir '.no-tunnel'
+$LogPath         = Join-Path $InstallDir 'addon.log'
+$ErrLogPath      = Join-Path $InstallDir 'addon.err.log'
+$TunnelLogPath   = Join-Path $InstallDir 'tunnel.log'
+$TunnelErrPath   = Join-Path $InstallDir 'tunnel.err.log'
+$UrlFilePath     = Join-Path $InstallDir 'current-url.txt'
+
+function Read-DotEnv {
+    $map = @{}
+    if (-not (Test-Path $EnvPath)) { return $map }
+    $lines = Get-Content -Path $EnvPath -Encoding UTF8
+    foreach ($raw in $lines) {
+        $line = $raw.TrimStart([char]0xFEFF).Trim()
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        $idx = $line.IndexOf('=')
+        if ($idx -lt 1) { continue }
+        $k = $line.Substring(0, $idx).Trim()
+        $v = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
+        $map[$k] = $v
+    }
+    return $map
 }
 
-# Optional built-in Cloudflare Quick Tunnel (default: enabled) for universal HTTPS access
-$TunnelUrl = $null
-$TunnelPid = $null
-if ($EnableTunnel) {
-    $CfUrl = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
-    if (-not (Test-Path $CloudflaredPath) -or $env:UPDATE_TUNNEL -eq '1') {
-        Write-Host '[*] Downloading Cloudflare Tunnel (cloudflared) for universal HTTPS access...' -ForegroundColor Cyan
-        try {
-            Invoke-FileDownload -Url $CfUrl -Destination $CloudflaredPath
-        } catch {
-            Write-Host "[!] Could not download cloudflared ($($_.Exception.Message)). Continuing with local/LAN URLs only." -ForegroundColor Yellow
+function Test-IsTrue([string]$val) {
+    if (-not $val) { return $false }
+    return @('1', 'true', 'yes', 'on') -contains $val.Trim().ToLowerInvariant()
+}
+
+function Get-LanIPv4 {
+    try {
+        $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' |
+            Sort-Object RouteMetric, InterfaceMetric |
+            Select-Object -First 1
+        if ($route) {
+            $ip = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 |
+                Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+                Select-Object -First 1 -ExpandProperty IPAddress
+            if ($ip) { return $ip }
+        }
+        $fallback = Get-NetIPAddress -AddressFamily IPv4 |
+            Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+            Select-Object -First 1 -ExpandProperty IPAddress
+        if ($fallback) { return $fallback }
+    } catch {}
+    return $null
+}
+
+$cfg          = Read-DotEnv
+$Port         = if ($cfg['PORT']) { $cfg['PORT'] } else { '7000' }
+$BindAddr     = if ($cfg['BIND_ADDR']) { $cfg['BIND_ADDR'] } else { '0.0.0.0' }
+$SecretKey    = $cfg['SECRET_KEY']
+$PublicMode   = Test-IsTrue $cfg['PUBLIC_MODE']
+$DirectMode   = if ($PublicMode) { $true } else { Test-IsTrue $cfg['DIRECT_LINK_MODE'] }
+$UltraFast    = Test-IsTrue $cfg['ULTRA_FAST_MODE']
+$EnableTunnel = ($env:DISABLE_TUNNEL -ne '1') -and (-not (Test-Path $NoTunnelFlag)) -and (Test-Path $CloudflaredPath)
+
+$BasePrefix = if ($PublicMode) { '' } else { "/$SecretKey" }
+$HealthUrl  = "http://127.0.0.1:$Port$BasePrefix/health"
+$LocalBase  = "http://127.0.0.1:$Port$BasePrefix"
+
+function Get-ManagedAddonProcs {
+    Get-CimInstance Win32_Process -Filter "Name='moviebox-stremio-addon.exe'" |
+        Where-Object { $_.ExecutablePath -eq $BinPath }
+}
+
+function Get-ForeignAddonProcs {
+    Get-CimInstance Win32_Process -Filter "Name='moviebox-stremio-addon.exe'" |
+        Where-Object { $_.ExecutablePath -ne $BinPath }
+}
+
+function Get-ManagedTunnelProcs {
+    Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" |
+        Where-Object {
+            $_.ExecutablePath -eq $CloudflaredPath -and $_.CommandLine -like "*127.0.0.1:$Port*"
+        }
+}
+
+function Test-AddonHealthy {
+    if (Get-Command curl.exe) {
+        $null = & curl.exe -fsS --max-time 2 $HealthUrl 2>$null
+        return ($LASTEXITCODE -eq 0)
+    }
+    try {
+        $r = Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 2 -UseBasicParsing
+        return ($r.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+function Read-TunnelUrl {
+    foreach ($f in @($TunnelErrPath, $TunnelLogPath)) {
+        if (Test-Path $f) {
+            $content = Get-Content -Path $f -Raw
+            if ($content -match '(https://[a-z0-9-]+\.trycloudflare\.com)') {
+                return $Matches[1]
+            }
         }
     }
+    return $null
+}
 
-    if (Test-Path $CloudflaredPath) {
-        Remove-Item $TunnelLogPath, $TunnelErrPath -ErrorAction SilentlyContinue
-        Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)...' -ForegroundColor Cyan
-        $tunnelProc = Start-Process -FilePath $CloudflaredPath `
-            -ArgumentList @('tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:7000') `
+function Set-DotEnvValue([string]$Key, [string]$Value) {
+    if (-not (Test-Path $EnvPath)) {
+        Set-Content -Path $EnvPath -Value "$Key=$Value`r`n" -Encoding UTF8
+        return
+    }
+    $raw = Get-Content -Path $EnvPath -Raw -Encoding UTF8
+    $pattern = "(?m)^(\uFEFF?)$([regex]::Escape($Key))=.*$"
+    if ($raw -match $pattern) {
+        $updated = [regex]::Replace($raw, $pattern, "`$1$Key=$Value")
+    } else {
+        if ($raw -and -not $raw.EndsWith("`n")) { $raw += "`r`n" }
+        $updated = "$raw$Key=$Value`r`n"
+    }
+    Set-Content -Path $EnvPath -Value $updated -NoNewline -Encoding UTF8
+}
+
+function Stop-ManagedAddonOnly {
+    $aProcs = @(Get-ManagedAddonProcs)
+    foreach ($p in $aProcs) {
+        Stop-Process -Id $p.ProcessId -Force
+    }
+    Start-Sleep -Milliseconds 400
+}
+
+function Stop-Managed {
+    Stop-ManagedAddonOnly
+    $tProcs = @(Get-ManagedTunnelProcs)
+    foreach ($p in $tProcs) {
+        Stop-Process -Id $p.ProcessId -Force
+    }
+    Start-Sleep -Milliseconds 200
+}
+
+function Start-Managed {
+    if (-not (Test-Path $BinPath)) {
+        if (-not $Quiet) { Write-Host "[!] Binary not found at $BinPath" -ForegroundColor Red }
+        exit 1
+    }
+
+    $foreign = @(Get-ForeignAddonProcs)
+    $addonHealthy = Test-AddonHealthy
+    $managedAddon = @(Get-ManagedAddonProcs)
+
+    if (-not $addonHealthy -and $managedAddon.Count -eq 0) {
+        if (-not $Quiet) { Write-Host '[*] Starting MovieBox Stremio Addon in the background...' -ForegroundColor Cyan }
+        Start-Process -FilePath $BinPath `
             -WorkingDirectory $InstallDir `
             -WindowStyle Hidden `
-            -RedirectStandardOutput $TunnelLogPath `
-            -RedirectStandardError $TunnelErrPath `
-            -PassThru
-        $TunnelPid = $tunnelProc.Id
+            -RedirectStandardOutput $LogPath `
+            -RedirectStandardError $ErrLogPath | Out-Null
 
-        for ($i = 0; $i -lt 40; $i++) {
+        for ($i = 0; $i -lt 16; $i++) {
             Start-Sleep -Milliseconds 500
-            if ($tunnelProc.HasExited) { break }
-            foreach ($logFile in @($TunnelErrPath, $TunnelLogPath)) {
-                if (Test-Path $logFile) {
-                    $content = Get-Content -Path $logFile -Raw -ErrorAction SilentlyContinue
-                    if ($content -match '(https://[a-z0-9-]+\.trycloudflare\.com)') {
-                        $TunnelUrl = $Matches[1]
-                        break
-                    }
-                }
-            }
-            if ($TunnelUrl) { break }
+            if (Test-AddonHealthy) { $addonHealthy = $true; break }
         }
+        $managedAddon = @(Get-ManagedAddonProcs)
+    } elseif ($managedAddon.Count -eq 0 -and $foreign.Count -gt 0 -and -not $Quiet) {
+        Write-Host "[!] Another moviebox-stremio-addon instance is already answering on port $Port (PID $($foreign[0].ProcessId))." -ForegroundColor Yellow
+    }
+
+    $tunnelUrl = $null
+    if ($EnableTunnel) {
+        $managedTunnel = @(Get-ManagedTunnelProcs)
+        if ($managedTunnel.Count -eq 0) {
+            Remove-Item $TunnelLogPath, $TunnelErrPath -Force
+            if (-not $Quiet) { Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)...' -ForegroundColor Cyan }
+            $tProc = Start-Process -FilePath $CloudflaredPath `
+                -ArgumentList @('tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:$Port") `
+                -WorkingDirectory $InstallDir `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput $TunnelLogPath `
+                -RedirectStandardError $TunnelErrPath `
+                -PassThru
+            for ($i = 0; $i -lt 40; $i++) {
+                Start-Sleep -Milliseconds 500
+                if ($tProc.HasExited) { break }
+                $tunnelUrl = Read-TunnelUrl
+                if ($tunnelUrl) { break }
+            }
+        } else {
+            $tunnelUrl = Read-TunnelUrl
+        }
+    }
+
+    $LocalManifest = "$LocalBase/manifest.json"
+    if ($tunnelUrl) {
+        Set-Content -Path $UrlFilePath -Value "$tunnelUrl$BasePrefix/manifest.json" -Encoding UTF8
+    } else {
+        Set-Content -Path $UrlFilePath -Value $LocalManifest -Encoding UTF8
+    }
+
+    if (-not $Quiet) {
+        Show-Summary -AddonHealthy $addonHealthy -TunnelUrl $tunnelUrl -ManagedAddon $managedAddon -ForeignAddon $foreign
     }
 }
 
-# Save a silent startup launcher script and optional Windows Startup shortcut (no admin required)
+function Show-Summary {
+    param($AddonHealthy, $TunnelUrl, $ManagedAddon, $ForeignAddon)
+    $LanIp = Get-LanIPv4
+    $tProcs = @(Get-ManagedTunnelProcs)
+    $statusText = if ($AddonHealthy) { 'Running' } else { 'Not responding (check addon logs)' }
+    $pidText = if ($ManagedAddon.Count -gt 0) {
+        "PID $($ManagedAddon[0].ProcessId)"
+    } elseif ($ForeignAddon.Count -gt 0) {
+        "External PID $($ForeignAddon[0].ProcessId)"
+    } else {
+        'not running'
+    }
+    $color = if ($AddonHealthy) { 'Green' } else { 'Yellow' }
+
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor $color
+    Write-Host " MovieBox Stremio Addon: $statusText ($pidText, ${BindAddr}:$Port)" -ForegroundColor $color
+    Write-Host " Mode: ULTRA_FAST_MODE=$($UltraFast.ToString().ToLowerInvariant()) | DIRECT_LINK_MODE=$($DirectMode.ToString().ToLowerInvariant()) | PUBLIC_MODE=$($PublicMode.ToString().ToLowerInvariant())" -ForegroundColor Gray
+    if ($TunnelUrl) {
+        $tPidStr = if ($tProcs.Count -gt 0) { "Tunnel PID $($tProcs[0].ProcessId)" } else { 'Tunnel active' }
+        Write-Host ''
+        Write-Host ' [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
+        Write-Host "   $TunnelUrl$BasePrefix/manifest.json" -ForegroundColor White
+        Write-Host "   Configure UI: $TunnelUrl$BasePrefix/configure" -ForegroundColor Gray
+        Write-Host "   ($tPidStr - free Quick Tunnel URL resets on reboot)" -ForegroundColor DarkGray
+        Write-Host ''
+    } elseif ($EnableTunnel -and $Action -ne 'status' -and $Action -ne 'url') {
+        Write-Host " [!] Tunnel URL not ready yet. Check: $TunnelErrPath" -ForegroundColor Yellow
+    } elseif ($EnableTunnel -and $tProcs.Count -eq 0) {
+        Write-Host ' [!] Tunnel is stopped. Run: addon' -ForegroundColor Yellow
+    }
+    Write-Host " This PC URL (Stremio/Nuvio) : $LocalBase/manifest.json" -ForegroundColor White
+    Write-Host " Configure UI                : $LocalBase/configure" -ForegroundColor Gray
+    if ($LanIp -and $BindAddr -eq '0.0.0.0') {
+        Write-Host " Home Wi-Fi LAN (Nuvio/HTTP) : http://${LanIp}:${Port}$BasePrefix/manifest.json" -ForegroundColor Gray
+    }
+    Write-Host " Health Check                : $HealthUrl" -ForegroundColor Gray
+    Write-Host " Saved URL file              : $UrlFilePath" -ForegroundColor Gray
+    Write-Host " Logs                        : $LogPath" -ForegroundColor Gray
+    Write-Host ''
+    Write-Host ' Commands: addon (start/links) | addon fast | addon restart | addon stop | addon status | addon logs' -ForegroundColor Cyan
+    if (-not $PublicMode) {
+        Write-Host ' Privacy : Keep your manifest URL private (it contains your SECRET_KEY).' -ForegroundColor Yellow
+    }
+    Write-Host '============================================================' -ForegroundColor $color
+}
+
+switch ($Action) {
+    'stop' {
+        Stop-Managed
+        if (-not $Quiet) { Write-Host '[OK] Stopped MovieBox Stremio Addon and managed tunnel.' -ForegroundColor Green }
+    }
+    'restart' {
+        Stop-Managed
+        Start-Managed
+    }
+    { $_ -in @('status', 'url') } {
+        $healthy = Test-AddonHealthy
+        $tUrl = if ($EnableTunnel -and @(Get-ManagedTunnelProcs).Count -gt 0) { Read-TunnelUrl } else { $null }
+        Show-Summary -AddonHealthy $healthy -TunnelUrl $tUrl -ManagedAddon @(Get-ManagedAddonProcs) -ForeignAddon @(Get-ForeignAddonProcs)
+    }
+    'fast' {
+        $next = -not $UltraFast
+        $nextStr = if ($next) { 'true' } else { 'false' }
+        Set-DotEnvValue -Key 'ULTRA_FAST_MODE' -Value $nextStr
+        $UltraFast = $next
+        $label = if ($next) { 'ON (VidRock + Vidora Prism + MovySX only)' } else { 'OFF (all active providers)' }
+        if (-not $Quiet) { Write-Host "[*] ULTRA_FAST_MODE -> $nextStr -- $label" -ForegroundColor Cyan }
+        Stop-ManagedAddonOnly
+        Start-Managed
+    }
+    'logs' {
+        Write-Host "=== addon.log ($LogPath) ===" -ForegroundColor Cyan
+        if (Test-Path $LogPath) { Get-Content -Path $LogPath -Tail 40 } else { Write-Host '(empty)' }
+        if ((Test-Path $ErrLogPath) -and (Get-Item $ErrLogPath).Length -gt 0) {
+            Write-Host "=== addon.err.log ($ErrLogPath) ===" -ForegroundColor Yellow
+            Get-Content -Path $ErrLogPath -Tail 30
+        }
+        if ((Test-Path $TunnelErrPath) -and (Get-Item $TunnelErrPath).Length -gt 0) {
+            Write-Host "=== tunnel.err.log ($TunnelErrPath) ===" -ForegroundColor Cyan
+            Get-Content -Path $TunnelErrPath -Tail 20
+        }
+    }
+    default {
+        Start-Managed
+    }
+}
+'@
+Set-Content -Path $AddonPs1Path -Value $addonPs1Content -Encoding UTF8
+
+# Install `addon.cmd` shim into $InstallDir\bin and add to User PATH (no admin required)
+$cmdContent = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$AddonPs1Path`" %*`r`n"
+Set-Content -Path $AddonCmdPath -Value $cmdContent -Encoding ASCII
+
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$pathParts = @()
+if ($userPath) { $pathParts = $userPath -split ';' | Where-Object { $_ -ne '' } }
+$alreadyInUserPath = $pathParts | Where-Object { $_.TrimEnd('\') -ieq $BinShimDir.TrimEnd('\') }
+if (-not $alreadyInUserPath) {
+    $newUserPath = (@($pathParts) + $BinShimDir) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+    Write-Host "[OK] Added 'addon' command to your User PATH ($BinShimDir)" -ForegroundColor Green
+}
+if (-not (($env:PATH -split ';') | Where-Object { $_.TrimEnd('\') -ieq $BinShimDir.TrimEnd('\') })) {
+    $env:PATH = "$BinShimDir;$env:PATH"
+}
+
+# Save a silent startup launcher script delegating to addon.ps1
 $launcherContent = @"
 `$ErrorActionPreference = 'SilentlyContinue'
-`$InstallDir      = '$InstallDir'
-`$BinPath         = Join-Path `$InstallDir 'moviebox-stremio-addon.exe'
-`$CloudflaredPath = Join-Path `$InstallDir 'cloudflared.exe'
-`$EnvPath         = Join-Path `$InstallDir '.env'
-`$LogPath         = Join-Path `$InstallDir 'addon.log'
-`$ErrLogPath      = Join-Path `$InstallDir 'addon.err.log'
-`$TunnelLogPath   = Join-Path `$InstallDir 'tunnel.log'
-`$TunnelErrPath   = Join-Path `$InstallDir 'tunnel.err.log'
-`$UrlFilePath     = Join-Path `$InstallDir 'current-url.txt'
-`$EnableTunnel    = `$$($EnableTunnel.ToString().ToLowerInvariant())
-
-# Stop duplicate addon / managed tunnel processes
-Get-Process -Name 'moviebox-stremio-addon' -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { `$_.ExecutablePath -eq `$CloudflaredPath -or `$_.CommandLine -like '*127.0.0.1:7000*' } |
-    ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 400
-
-if (Test-Path `$BinPath) {
-    Start-Process -FilePath `$BinPath -WorkingDirectory `$InstallDir -WindowStyle Hidden ``
-        -RedirectStandardOutput `$LogPath -RedirectStandardError `$ErrLogPath | Out-Null
-}
-
-if (`$EnableTunnel -and (Test-Path `$CloudflaredPath)) {
-    Remove-Item `$TunnelLogPath, `$TunnelErrPath -ErrorAction SilentlyContinue
-    `$tProc = Start-Process -FilePath `$CloudflaredPath ``
-        -ArgumentList @('tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:7000') ``
-        -WorkingDirectory `$InstallDir -WindowStyle Hidden ``
-        -RedirectStandardOutput `$TunnelLogPath -RedirectStandardError `$TunnelErrPath -PassThru
-    `$secretLine = Select-String -Path `$EnvPath -Pattern '^SECRET_KEY=' | Select-Object -First 1
-    `$SecretKey = (`$secretLine.Line -replace '^SECRET_KEY=', '').Trim().Trim('"').Trim("'")
-    for (`$i = 0; `$i -lt 40; `$i++) {
-        Start-Sleep -Milliseconds 500
-        if (`$tProc.HasExited) { break }
-        foreach (`$f in @(`$TunnelErrPath, `$TunnelLogPath)) {
-            if (Test-Path `$f) {
-                `$c = Get-Content -Path `$f -Raw -ErrorAction SilentlyContinue
-                if (`$c -match '(https://[a-z0-9-]+\.trycloudflare\.com)') {
-                    Set-Content -Path `$UrlFilePath -Value "`$(`$Matches[1])/`$SecretKey/manifest.json" -Encoding UTF8
-                    exit 0
-                }
-            }
-        }
-    }
-}
+& '$AddonPs1Path' restart -Quiet
 "@
 Set-Content -Path $LauncherPath -Value $launcherContent -Encoding UTF8
 
@@ -285,41 +499,16 @@ if ($EnableStartup -and $StartupDir) {
     }
 }
 
-$LanIp = Get-LanIPv4
-$LocalManifest = "http://127.0.0.1:7000/$SecretKey/manifest.json"
-if ($TunnelUrl) {
-    Set-Content -Path $UrlFilePath -Value "$TunnelUrl/$SecretKey/manifest.json" -Encoding UTF8
-} else {
-    Set-Content -Path $UrlFilePath -Value $LocalManifest -Encoding UTF8
-}
+# Start server + tunnel and print full links via addon.ps1
+& $AddonPs1Path start
 Write-Host ''
-Write-Host '============================================================' -ForegroundColor Green
-Write-Host " Running! (Addon PID $($proc.Id), listening on ${BindAddr}:7000)" -ForegroundColor Green
-if ($TunnelUrl) {
-    Write-Host ''
-    Write-Host ' [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
-    Write-Host "   $TunnelUrl/$SecretKey/manifest.json" -ForegroundColor White
-    Write-Host "   (Tunnel PID $TunnelPid - note: free Quick Tunnel URL resets on PC reboot)" -ForegroundColor DarkGray
-    Write-Host ''
-} elseif ($EnableTunnel) {
-    Write-Host " [!] Tunnel URL not ready yet. Check: $TunnelErrPath" -ForegroundColor Yellow
-}
-Write-Host " This PC URL (Stremio/Nuvio) : $LocalManifest" -ForegroundColor White
-if ($LanIp -and $BindAddr -eq '0.0.0.0') {
-    Write-Host " Home Wi-Fi LAN (Nuvio/HTTP) : http://${LanIp}:7000/$SecretKey/manifest.json" -ForegroundColor Gray
-}
-Write-Host " Health Check                : http://127.0.0.1:7000/$SecretKey/health" -ForegroundColor Gray
-Write-Host " Saved URL file              : $UrlFilePath" -ForegroundColor Gray
-Write-Host " Logs                        : $LogPath" -ForegroundColor Gray
+Write-Host ' [TIP] Anytime the server stops or you need your links again, just type:  addon' -ForegroundColor Cyan
+Write-Host '       (Open a new PowerShell/CMD window if needed after first install.)' -ForegroundColor DarkGray
 if ($startupConfigured) {
-    Write-Host " Auto-start on login         : Enabled (remove: Remove-Item '$StartupShortcut')" -ForegroundColor Gray
+    Write-Host "       Auto-start on login: Enabled (remove: Remove-Item '$StartupShortcut')" -ForegroundColor Gray
 }
-Write-Host ' Stop all                    : Stop-Process -Name moviebox-stremio-addon,cloudflared -ErrorAction SilentlyContinue' -ForegroundColor Gray
-Write-Host ' Privacy                     : Keep your manifest URL private (it contains your SECRET_KEY).' -ForegroundColor Yellow
-if ($BindAddr -eq '0.0.0.0' -and -not $fwConfigured -and -not $TunnelUrl) {
-    Write-Host ''
+if ($BindAddr -eq '0.0.0.0' -and -not $fwConfigured -and -not $EnableTunnel) {
     Write-Host ' [!] If LAN devices cannot connect, run once in Admin PowerShell:' -ForegroundColor Yellow
     Write-Host '     New-NetFirewallRule -DisplayName "MovieBox Stremio Addon" -Direction Inbound -Protocol TCP -LocalPort 7000 -Profile Private -Action Allow' -ForegroundColor Yellow
 }
-Write-Host ' Re-run this script anytime to update or get a fresh HTTPS URL.' -ForegroundColor Gray
-Write-Host '============================================================' -ForegroundColor Green
+Write-Host '       Re-run the installer anytime to update to the latest version.' -ForegroundColor Gray
