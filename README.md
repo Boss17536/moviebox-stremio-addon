@@ -11,7 +11,7 @@ An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `
 >
 > This project is currently in **Beta** and still lacks customization options such as **audio selection**, **quality selection**, and other preferences. These and many more features are planned for upcoming updates.
 >
-> - **Slowness / Heavy Traffic:** Streams or lookups can occasionally be slow under heavy use. If you want maximum speed and control, you can **self-host** your own instance using the guide in [Boss17536/moviebox-stremio-addon](https://github.com/Boss17536/moviebox-stremio-addon).
+> - **Cloudflare Link Error:** If your `trycloudflare.com` link shows a DNS / "This site can't be reached" error, wait a few minutes without restarting — free Cloudflare Quick Tunnels can occasionally lag due to **Cloudflare server-side delays** (run `addon status` to re-check). If the error persists on the same Wi-Fi, use the **Home Wi-Fi LAN** URL printed by the installer (`http://<YOUR-LAN-IP>:7000/<YOUR_SECRET_KEY>/manifest.json` for Nuvio/HTTP clients on the same network, or `http://127.0.0.1:7000/<YOUR_SECRET_KEY>/manifest.json` on the same device).
 > - **More Coming Soon:** Stay tuned for upcoming updates — faster performance and new features are on the way.
 
 ## Demo (Real-Time Playback Speed)
