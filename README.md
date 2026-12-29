@@ -1,208 +1,153 @@
-# MovieBox Stremio Addon
+<div align="center">
 
-[![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
-[![Latest Release](https://img.shields.io/github/v/release/Boss17536/moviebox-stremio-addon?color=blue)](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest)
+# Rust Media Resolver
+
+**Self-hosted media resolution for Stremio & Nuvio**
+
+[![Rust](https://img.shields.io/badge/Rust-2021-orange?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
+[![Self-hosted](https://img.shields.io/badge/Self--hosted-Residential%20IP-2ea44f?style=for-the-badge)](docs/ARCHITECTURE.md)
+[![Docker](https://img.shields.io/badge/Docker-Multi--Arch-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://github.com/Boss17536/moviebox-stremio-addon/pkgs/container/moviebox-stremio-addon)
+[![ARM64](https://img.shields.io/badge/ARM64-Linux%20%7C%20macOS%20%7C%20Android-blueviolet?style=for-the-badge)](#quick-start)
+
+[![Latest Release](https://img.shields.io/github/v/release/Boss17536/moviebox-stremio-addon?style=flat-square&color=blue)](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest)
 [![Build & Release](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml/badge.svg)](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `axum` and `tokio`. Paste **one command** on Windows, macOS, Linux (`x86_64` & `ARM64`), or Android (Termux)—or pull the multi-arch Docker image—to get a sub-second local server with a built-in **HTTPS tunnel**: your own residential IP, zero accounts, and zero hosting fees.
+**Fast asynchronous lookups. Intelligent caching. Self-hosted deployment. Open-source customization.**
 
-> **⚠️ Beta Notice**
+<sub>Repository slug remains <code>moviebox-stremio-addon</code>.</sub>
+
+[Demo](#demo-real-time-playback-speed) • [Why This Project?](#why-this-project) • [Features](#features) • [Architecture](#architecture) • [Benchmarks](#performance-benchmarks) • [Quick Start](#quick-start) • [Developer Docs](#developer-documentation) • [Security & Contributing](#security-and-contributing)
+
+</div>
+
+---
+
+## Demo (Real-Time Playback Speed)
+
+[![Rust Media Resolver Speed Demo](assets/demo-preview.gif)](assets/demo.mp4)
+
+> Click the preview above to watch the **[full 720p HD demo video with audio (`assets/demo.mp4`)](assets/demo.mp4)** — showing instant lookups & playback across Movies and Anime (*Inception*, *Caddo Lake*, *Black Clover*, *Split*, *Triangle*, *My Hero Academia*, and *Dr. Stone*).
+
+> [!WARNING]
+> **Beta Notice**
 >
 > This project is currently in **Beta** and still lacks customization options such as **audio selection**, **quality selection**, and other preferences. These and many more features are planned for upcoming updates.
 >
 > - **Cloudflare Link Error:** If your `trycloudflare.com` link shows a DNS / "This site can't be reached" error, wait a few minutes without restarting — free Cloudflare Quick Tunnels can occasionally lag due to **Cloudflare server-side delays** (run `addon status` to re-check). If the error persists on the same Wi-Fi, use the **Home Wi-Fi LAN** URL printed by the installer (`http://<YOUR-LAN-IP>:7000/<YOUR_SECRET_KEY>/manifest.json` for Nuvio/HTTP clients on the same network, or `http://127.0.0.1:7000/<YOUR_SECRET_KEY>/manifest.json` on the same device).
 > - **More Coming Soon:** Stay tuned for upcoming updates — faster performance and new features are on the way.
 
-## Demo (Real-Time Playback Speed)
+---
 
-[![MovieBox Stremio Addon Speed Demo](assets/demo-preview.gif)](assets/demo.mp4)
+## Why This Project?
 
-> Click the preview above to watch the **[full 720p HD demo video with audio (`assets/demo.mp4`)](assets/demo.mp4)** — showing instant lookups & playback across Movies and Anime (*Inception*, *Caddo Lake*, *Black Clover*, *Split*, *Triangle*, *My Hero Academia*, and *Dr. Stone*).
+Publicly hosted Stremio addons routinely suffer from datacenter IP blocks, rate limits, cold starts, and single-server bottlenecks. **Rust Media Resolver** flips that model by running a tiny, compiled native binary on hardware you already own—a laptop, Raspberry Pi, home server, or Android phone:
+
+- **Local Deployment & Residential IP**: Requests originate from your own network with zero accounts, zero telemetry, and zero hosting fees.
+- **Async Rust Architecture**: Built on `tokio` and `axum`, concurrent provider fan-out resolves streams in parallel with hedged retries and an early-exit window (`800 ms` soft grace) instead of waiting for slow mirrors.
+- **Two-Tier Intelligent Caching**: Hot lookups return in **~1 ms** from a lock-free `DashMap` RAM cache backed by persistent SQLite WAL storage and Stale-While-Revalidate (SWR) refreshes.
+- **Full Control Over Your Instance**: Toggle between full multi-provider mode, `ULTRA_FAST_MODE` (top 3 fastest sources), or `DIRECT_LINK_MODE` (zero-egress cloud mode), and customize ranking or providers in minutes.
+
+---
 
 ## Features
 
-- **One-Command Install + Auto HTTPS Tunnel**: Automatically downloads the prebuilt native binary and `cloudflared`, generates a private 64-character `SECRET_KEY`, installs the **`addon`** terminal command, and prints a ready-to-paste `https://` manifest URL that works on **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio**.
-- **Sub-Second Lookups & Stale-While-Revalidate (SWR)**: Lock-free in-memory `DashMap` RAM cache backed by SQLite, request coalescing, and automatic next-episode prewarming so binge-watching resolves in milliseconds.
-- **Netflix-Style Auto-Failover (`bingeGroup`)**: Emits consistent `behaviorHints.bingeGroup` identifiers and multi-mirror CDN candidates so Stremio automatically falls over to the next stream if a host errors out.
-- **Auto-Healing Domains**: Optional `REMOTE_CONFIG_URL` polls a JSON config at startup and every 12 hours to refresh upstream hosts without restarting your binary.
-- **English-First Ranking & Hardened Security**: Prioritizes English/Dual-Audio and Original tracks, verifies your path `SECRET_KEY` in constant time, signs proxy URLs with HMAC-SHA256, and guards scraped URLs against SSRF.
+| Feature | What It Does | Technology Behind It |
+| :--- | :--- | :--- |
+| **One-Command Install + HTTPS Tunnel** | Installs the native binary, generates a 64-char `SECRET_KEY`, adds the `addon` CLI, and prints a ready-to-paste `https://` URL for Stremio & Nuvio. | Cross-platform shell/PowerShell installers + `cloudflared` quick tunnel + SHA-256 verification |
+| **Sub-Second Cached Lookups** | Serves repeat lookups in ~1 ms and refreshes stale entries silently in the background without blocking playback. | Lock-free `DashMap` in-memory cache + bundled `rusqlite` (WAL mode) + Stale-While-Revalidate (SWR) |
+| **Request Coalescing & Prewarming** | Deduplicates simultaneous lookups for the same title and prewarms the next episode while you watch. | Per-key async bundle locks + background `tokio::spawn` prewarm tasks |
+| **Netflix-Style Auto-Failover** | Groups ranked mirrors so Stremio automatically falls back to the next stream if a CDN host fails. | Consistent `behaviorHints.bingeGroup` identifiers + EWMA latency-scored `HostPool` |
+| **Adaptive Range & HLS/DASH Proxy** | Smooths playback and seeking on high-bitrate files and rewrites playlists without writing media to disk. | Parallel HTTP Range ring-buffer proxy (`/play`) + zero-copy RAM segment cache (`/hls`, `/dash`) |
+| **Flexible Execution Modes** | Switch between full catalog/4K fan-out, 3-provider speed mode (`addon fast`), or zero-egress direct links. | Runtime `.env` flags: `ULTRA_FAST_MODE` & `DIRECT_LINK_MODE` |
+| **Auto-Healing Upstream Domains** | Refreshes upstream host lists at startup and every 12 hours without restarting or rebuilding the binary. | Optional `REMOTE_CONFIG_URL` JSON poller |
+| **Hardened Security & Ranking** | Prioritizes English/Original tracks while locking down routes, proxy tokens, and outbound requests. | Constant-time `subtle` path auth, domain-separated HMAC-SHA256 tokens, SSRF IP guard, log redaction |
 
 ---
 
-## Quick Start (One Command)
+## Architecture
 
-### 1. Windows (PowerShell)
-
-```powershell
-irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
+```mermaid
+flowchart LR
+    Client["Stremio / Nuvio Client"] -->|"HTTPS (Cloudflare / Tailscale) or LAN"| Router["Axum Router + Auth & Rate Limit"]
+    Router -->|"1. Check Hot Cache (~1 ms)"| RAM["DashMap RAM Cache"]
+    RAM -->|"Miss"| SQLite["SQLite WAL Cache (./data/)"]
+    SQLite -->|"Miss / Stale SWR"| Hub["ProviderHub (Tokio JoinSet Fan-Out)"]
+    Hub -->|"Hedged Requests + Circuit Breakers"| Providers["Upstream Providers (Default / ULTRA_FAST_MODE)"]
+    Providers --> Rank["Ranking & Deduplication (English-first, bingeGroup)"]
+    Rank -->|"Store & Coalesce"| RAM
+    Rank -->|"DIRECT_LINK_MODE=false"| Proxy["HMAC-Signed Proxy (/play Range Ring-Buffer, /hls, /dash, /sub)"]
+    Rank -->|"DIRECT_LINK_MODE=true"| Direct["Direct CDN URLs (Header-Free)"]
+    Proxy --> Client
+    Direct --> Client
 ```
 
-Downloads the latest prebuilt `.exe` and `cloudflared`, generates a random 64-character `SECRET_KEY`, starts both in the background, and prints your ready-to-paste **`https://...trycloudflare.com`** Stremio & Nuvio URL.
-- **Video guide:** [Watch the Windows installation walkthrough (`assets/install-windows.mp4`)](assets/install-windows.mp4)
-- Re-run the same command anytime to update without changing your `SECRET_KEY` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
-- *Note*: Binaries are compiled transparently by GitHub Actions with verifiable [`SHA256SUMS.txt`](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest).
-
-### 2. macOS (Apple Silicon `arm64` & Intel `x86_64`)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-macos.sh | bash
-```
-
-Auto-detects Apple Silicon or Intel, downloads the prebuilt binary and `cloudflared` (verifying SHA-256 and clearing Gatekeeper quarantine), optionally installs `launchd` LaunchAgents to auto-start on login, and prints your universal **`https://...trycloudflare.com`** URL.
-
-### 3. Linux (`x86_64` & `ARM64` — Oracle Free Tier / Raspberry Pi + Optional `systemd`)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-linux.sh | bash
-```
-
-Auto-detects `x86_64` or `aarch64`/`arm64`, downloads the static musl binary plus `cloudflared`, generates `.env`, optionally sets up `systemd --user` services, and prints your universal **`https://...trycloudflare.com`** Stremio & Nuvio URL (set `DISABLE_TUNNEL=1` to skip the tunnel).
-
-### 4. Android (Termux)
-
-Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (not the outdated Play Store build), then run:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-termux.sh | bash
-```
-
-Acquires a wake lock, installs `cloudflared`, downloads the `aarch64-linux-android` binary, generates `.env`, sets up **Termux:Boot** auto-start + background watchdog, and prints your universal **`https://...trycloudflare.com`** URL.
-- **Video guide:** [Watch the Phone / Android installation walkthrough (`assets/install-android.mp4`)](assets/install-android.mp4)
-
-### 5. Docker (Multi-Arch `linux/amd64` & `linux/arm64` via GHCR)
-
-```bash
-docker run -d --name moviebox-addon --restart unless-stopped \
-  -p 7000:7000 \
-  -e SECRET_KEY="$(openssl rand -hex 32)" \
-  -e DIRECT_LINK_MODE=false \
-  -v moviebox_data:/app/data \
-  ghcr.io/boss17536/moviebox-stremio-addon:latest
-```
-
-Set `-e DIRECT_LINK_MODE=true` for zero-egress cloud/VPS deployments. Print your manifest URL with `docker logs moviebox-addon`.
+For a complete breakdown of every module in `src/`, cache tables, circuit breakers, and proxy internals, see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**.
 
 ---
 
-## Daily Command: `addon` (Start Anytime & Show Links)
+## Performance Benchmarks
 
-After running the one-command installer once on **Windows (PowerShell / CMD)**, **Android (Termux)**, **Linux**, or **macOS**, you can type **`addon`** anytime if the server stops, after a reboot, or whenever you want your links again:
+Measured live against **v0.2.3** (`release` profile: `opt-level = 3`, thin LTO, stripped) on Windows 11 (`x86_64`), localhost `127.0.0.1:7000`, `ULTRA_FAST_MODE=false`:
 
-```bash
-addon          # prints live links (starts server + tunnel if stopped)
-addon fast     # toggles ULTRA_FAST_MODE=true / false (keeps your HTTPS URL intact)
-addon status   # checks running state & links without restarting
-addon stop     # stops addon + tunnel
-addon          # brings both back up cleanly with fresh URLs
-addon logs     # inspect recent server/tunnel logs
-```
+| Metric / Endpoint | Sample Size | Median | Min – Max | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET /manifest.json` | 20 runs | **0.87 ms** | 0.78 – 1.38 ms | Static JSON response + constant-time key check |
+| `GET /health` | 20 runs | **1.04 ms** | 0.78 – 32.68 ms | Live provider circuit-breaker & cache telemetry |
+| Warm RAM cache hit (`/stream/movie/...`) | 20 runs | **1.10 ms** | 0.98 – 1.53 ms | Lock-free `DashMap` hit (zero upstream I/O) |
+| Cold multi-provider lookup (default mode) | Live titles | **1.34 s – 5.24 s** | 1.34 – 5.24 s | Hard-capped at 7.0 s; `800 ms` soft-grace early exit |
+| Process RAM footprint (Working Set) | Live server | **24.2 – 30.4 MB** | 24.2 MB idle | Includes Tokio runtime, `DashMap`, and SQLite WAL |
+| Prebuilt binary size (v0.2.3) | 6 targets | **4.9 – 5.3 MiB** | 11.7 MiB `.exe` | Compressed `.tar.gz` (Linux/macOS/Android) / raw Windows `.exe` |
 
-It starts the server (and Cloudflare HTTPS tunnel, if enabled) when stopped, then prints your **Universal HTTPS URL**, **Local/LAN URLs**, and **Health Check**.
+Full test conditions, methodology, and copy-pasteable reproduction scripts are published in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
-| Command | What it does |
+---
+
+## Quick Start
+
+Paste **one command** for your platform. Every installer verifies the release binary's SHA-256 checksum, creates your private `SECRET_KEY`, starts the server + HTTPS tunnel, and prints your ready-to-paste manifest URL.
+
+| Platform | One-Command Install | Notes & Guides |
+| :--- | :--- | :--- |
+| **Windows** (`x86_64`, PowerShell) | `irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 \| iex` | [Video walkthrough (`assets/install-windows.mp4`)](assets/install-windows.mp4) • Re-run anytime to update without changing `SECRET_KEY` |
+| **macOS** (`arm64` & `x86_64`) | `curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-macos.sh \| bash` | Auto-detects Apple Silicon/Intel, clears Gatekeeper quarantine, optional `launchd` auto-start |
+| **Linux** (`x86_64` & `ARM64`) | `curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-linux.sh \| bash` | Static `musl` binary (Raspberry Pi / Oracle Free Tier), optional `systemd --user` service |
+| **Android** (Termux) | `curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-termux.sh \| bash` | Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) first • [Video walkthrough (`assets/install-android.mp4`)](assets/install-android.mp4) |
+| **Docker** (`amd64` & `arm64`) | `docker run -d --name moviebox-addon --restart unless-stopped -p 7000:7000 -e SECRET_KEY="$(openssl rand -hex 32)" -e DIRECT_LINK_MODE=false -v moviebox_data:/app/data ghcr.io/boss17536/moviebox-stremio-addon:latest` | Set `-e DIRECT_LINK_MODE=true` for zero-egress cloud/VPS • Print URL with `docker logs moviebox-addon` |
+
+### Daily Command: `addon`
+
+After running any one-command installer, type **`addon`** anytime to start the server, toggle speed mode, or reprint your links:
+
+| Command | What It Does |
 | :--- | :--- |
-| `addon` *(or `addon start`)* | Starts the server + HTTPS tunnel (if not running) and prints your links |
-| `addon fast` | Toggles `ULTRA_FAST_MODE` (`true` = VidRock + Vidora Prism + MovySX only; run again for `false` = all active providers) and restarts only the addon server |
-| `addon status` *(or `addon url`)* | Shows whether the server/tunnel are running and prints current links |
-| `addon restart` | Cleanly restarts the server + tunnel (use after editing `.env`) |
+| `addon` *(or `addon start`)* | Starts the server + HTTPS tunnel (if stopped) and prints your live links |
+| `addon fast` | Toggles `ULTRA_FAST_MODE` (`true` = VidRock + Vidora Prism + MovySX only; `false` = all active providers) without changing your HTTPS URL |
+| `addon status` *(or `addon url`)* | Checks running state and prints current Universal HTTPS & LAN links |
+| `addon restart` | Cleanly restarts server + tunnel (use after editing `.env`) |
 | `addon stop` | Stops the server and managed HTTPS tunnel |
-| `addon logs` | Prints the latest server and tunnel log lines |
+| `addon logs` | Prints recent server and tunnel log lines |
 
----
+<details>
+<summary><strong>HTTPS Tunnels, Permanent URLs (Tailscale / Cloudflare), LAN & Firewall</strong></summary>
 
-## Automatic HTTPS Tunnel, Home Wi-Fi (LAN) & Permanent URLs
-
-### Built-In Cloudflare Quick Tunnel (Default — Works on Stremio & Nuvio Everywhere)
-
-All four one-click installers automatically download and start `cloudflared` to create a free, zero-account **`https://xxxx.trycloudflare.com/<YOUR_SECRET_KEY>/manifest.json`** URL. Because it uses real **HTTPS**, it works immediately in **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio** on any device—both on your home Wi-Fi and away from home.
-
-> **Cloudflare link showing an error ("This site can't be reached" / DNS error)?**
-> Wait a few minutes without restarting — free `trycloudflare.com` links can occasionally take a bit to activate due to **Cloudflare server-side delays**. Run `addon status` after a few minutes to check when it goes live.
-
-- **Note on Quick Tunnel DNS & restarts**: Brand-new free Cloudflare Quick Tunnel subdomains (`*.trycloudflare.com`) can sometimes take **2–5+ minutes** for Cloudflare's DNS to activate — keep the tunnel running (restarting resets the timer). Re-running the installer keeps your existing tunnel alive unless you set `NEW_TUNNEL=1`. For an **instant, permanent** HTTPS URL that never resets, use **Tailscale Funnel** below.
-- **Home Wi-Fi / LAN (`http://<LAN-IP>:7000`)**: The server also binds to `0.0.0.0:7000` by default, which works directly in **Nuvio** and other native HTTP clients on your home Wi-Fi (Stremio requires `https://` for non-`127.0.0.1` hosts).
-- **Windows Firewall note**: If LAN HTTP clients on your Wi-Fi cannot reach port `7000`, run PowerShell as Administrator once:
+- **Built-in Cloudflare Quick Tunnel (Default)**: Works immediately in Stremio (Web, Desktop, Android, Android TV, LG webOS, iOS) and Nuvio anywhere. New `*.trycloudflare.com` subdomains can occasionally take **2–5 minutes** for DNS propagation—keep the tunnel running (restarting resets the timer) and run `addon status`. Re-running the installer keeps your existing tunnel alive unless `NEW_TUNNEL=1` is set.
+- **Home Wi-Fi / LAN (`http://<LAN-IP>:7000`)**: Binds to `0.0.0.0:7000` by default for Nuvio and local HTTP clients. On Windows, if LAN clients cannot reach port `7000`, run once in an elevated PowerShell:
   ```powershell
   New-NetFirewallRule -DisplayName "MovieBox Stremio Addon" -Direction Inbound -Protocol TCP -LocalPort 7000 -Profile Private -Action Allow
   ```
+- **Option A — Tailscale Funnel (Instant Permanent HTTPS URL)**:
+  ```bash
+  tailscale funnel 7000
+  # Install URL: https://<machine>.<tailnet>.ts.net/<YOUR_SECRET_KEY>/manifest.json
+  ```
+- **Option B — Permanent Cloudflare Named Tunnel (Own Domain)**:
+  Point `streams.yourdomain.com` to `http://127.0.0.1:7000` in Cloudflare Zero Trust, then install `https://streams.yourdomain.com/<YOUR_SECRET_KEY>/manifest.json`.
 
-### Option A: Tailscale Funnel (Easiest — Permanent HTTPS URL)
+</details>
 
-1. Install [Tailscale](https://tailscale.com/download) on the machine running the addon and enable **Funnel** in your Tailscale admin console.
-2. Expose local port `7000`:
-   ```bash
-   tailscale funnel 7000
-   ```
-3. Tailscale prints a permanent HTTPS URL like `https://<machine>.<tailnet>.ts.net`. Your Stremio install URL becomes:
-   ```text
-   https://<machine>.<tailnet>.ts.net/<YOUR_SECRET_KEY>/manifest.json
-   ```
-
-### Option B: Permanent Cloudflare Named Tunnel (With Your Own Domain)
-
-Create a tunnel in the Cloudflare Zero Trust dashboard pointing `streams.yourdomain.com` to `http://127.0.0.1:7000`, and install:
-```text
-https://streams.yourdomain.com/<YOUR_SECRET_KEY>/manifest.json
-```
-
----
-
-## Configuration (`.env`)
-
-See [`.env.example`](.env.example) for all options. Key toggles:
-
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `SECRET_KEY` | *(required)* | 16+ char URL-safe token protecting all addon routes |
-| `BIND_ADDR` | `0.0.0.0` | Bind interface (`0.0.0.0` for LAN + tunnel; set `127.0.0.1` for local-only) |
-| `PORT` | `7000` | HTTP listening port |
-| `DIRECT_LINK_MODE` | `false` | `false` = full local proxy; `true` = zero-egress direct CDN links only |
-| `ULTRA_FAST_MODE` | `false` | `false` = all active providers (4K/Remux/anime); `true` = only VidRock, Vidora Prism & MovySX |
-| `REMOTE_CONFIG_URL` | *(unset)* | Optional HTTPS JSON URL polled every 12h for auto-healing host lists |
-| `ANIWATCH_API_URLS` | *(unset)* | Comma-separated self-hosted `aniwatch-api` v2 URLs for 1080p HLS anime |
-
----
-
-## Customize With AI (Beginner Guide)
-
-Want Hindi, Spanish, Italian, or Portuguese ranked first, **4K/1080p only**, or your own local provider? Follow **[`docs/AI-CUSTOMIZATION.md`](docs/AI-CUSTOMIZATION.md)** for copy-pasteable AI prompts and build commands — customizing ranking weights, filters, or adding providers **does not slow down** the caching, async fan-out, or proxy architecture.
-
----
-
-## Security, Verification & Build from Source
-
-See [`SECURITY.md`](SECURITY.md) for the full security model. Every release binary is compiled transparently by GitHub Actions with **SHA-256 checksum verification** built into all four installers and **GitHub Build Provenance Attestations**.
-
-### Safer / Local-Only Install (No Public Tunnel, Localhost Only)
-If you only want to test locally on the same PC without opening a Cloudflare tunnel or LAN port:
-```powershell
-$env:LOCAL_ONLY = '1'; $env:DISABLE_TUNNEL = '1'
-irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
-```
-
-### Inspect Before Running (Instead of Piping Directly)
-```powershell
-curl.exe -fSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 -o install-windows.ps1
-notepad install-windows.ps1   # review the script first
-.\install-windows.ps1
-```
-
-### Verify Binary Provenance (GitHub CLI)
-```bash
-gh attestation verify moviebox-stremio-addon-windows-x86_64.exe --repo Boss17536/moviebox-stremio-addon
-```
-
-### Build from Source (No Prebuilt Binaries)
-```bash
-git clone https://github.com/Boss17536/moviebox-stremio-addon.git
-cd moviebox-stremio-addon
-cargo run --release
-```
-
----
-
-## Uninstall
+<details>
+<summary><strong>Uninstall Commands (Windows, macOS, Linux, Termux)</strong></summary>
 
 - **Windows (PowerShell):**
   ```powershell
@@ -233,12 +178,92 @@ cargo run --release
   rm -rf "$HOME/moviebox-stremio-addon"
   ```
 
+</details>
+
 ---
 
-## Player & Codec Compatibility Disclaimer
+## Developer Documentation
 
-Streams packaged as **`MKV`**, **`HEVC` (H.265)**, or **`EAC3` / `DTS` / `TrueHD`** are marked with `behaviorHints.notWebReady: true` (`Ext/HW` badge). They **will not play in Stremio Web's browser HTML5 player** and may fail on some Smart TV web players. Use **Stremio Desktop**, the **Stremio Android app**, or an external player (**VLC** / **mpv** / **ExoPlayer**) for full codec support.
+### Codebase Overview
 
-## Disclaimer
+The project is a single Rust 2021 crate (`Cargo.toml`) organized cleanly under `src/`:
 
-This software is a self-hosted indexing and streaming proxy tool provided for educational and personal use. You are solely responsible for how you deploy and configure it in your jurisdiction.
+- `src/main.rs` & `src/server.rs` — Tokio entrypoint, Axum router, CORS, constant-time auth, and log redaction.
+- `src/cache.rs` — Two-tier `DashMap` + bundled `rusqlite` WAL cache, SWR grace logic, and per-key request coalescing.
+- `src/providers/` — Modular provider adapters, `ProviderHub` fan-out (`mod.rs`), `cinemeta.rs` metadata resolver, and `ranking.rs` scoring engine.
+- `src/proxy.rs` — Adaptive parallel HTTP Range ring-buffer (`/play`), zero-copy HLS/DASH rewriters (`/hls`, `/dash`), and subtitle passthrough (`/sub`).
+- `src/security.rs`, `src/host_pool.rs`, `src/metrics.rs`, `src/remote_config.rs`, `src/config.rs` — HMAC-SHA256 signing, SSRF validation, hedged host pools, circuit breakers, 12-hour remote config poller, and `.env` loader.
+
+### Key Configuration (`.env`)
+
+See [`.env.example`](.env.example) for the complete list of variables:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SECRET_KEY` | *(required)* | 16+ char URL-safe token protecting all addon routes |
+| `BIND_ADDR` | `0.0.0.0` | Bind interface (`0.0.0.0` for LAN + tunnel; `127.0.0.1` for localhost-only) |
+| `PORT` | `7000` | HTTP listening port |
+| `DIRECT_LINK_MODE` | `false` | `false` = full local proxy; `true` = zero-egress direct CDN links only |
+| `ULTRA_FAST_MODE` | `false` | `false` = all active providers; `true` = only VidRock, Vidora Prism & MovySX |
+| `REMOTE_CONFIG_URL` | *(unset)* | Optional HTTPS JSON URL polled every 12h for auto-healing host lists |
+| `ANIWATCH_API_URLS` | *(unset)* | Comma-separated self-hosted `aniwatch-api` v2 URLs for 1080p HLS anime |
+
+### Build from Source
+
+```bash
+git clone https://github.com/Boss17536/moviebox-stremio-addon.git
+cd moviebox-stremio-addon
+cp .env.example .env   # set SECRET_KEY
+cargo test --all-targets
+cargo run --release
+```
+
+### Documentation & AI Customization
+
+- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — Deep dive into the async pipeline, caching layers, proxy, and provider orchestration.
+- **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Measured performance numbers and reproducible benchmark scripts.
+- **[`docs/AI-CUSTOMIZATION.md`](docs/AI-CUSTOMIZATION.md)** — Copy-pasteable AI prompts to rank Hindi/Spanish/Italian/Portuguese first, filter to 4K/1080p only, or add custom providers without slowing down the engine.
+
+---
+
+## Security and Contributing
+
+### Security Model & Verification
+
+Every release binary is compiled transparently by GitHub Actions with **automated SHA-256 checksum verification** in all installers and **GitHub Build Provenance Attestations**. Read [`SECURITY.md`](SECURITY.md) for the full threat model.
+
+<details>
+<summary><strong>Local-Only Install, Inspect Before Running & Provenance Verification</strong></summary>
+
+- **Local-only install (no tunnel, localhost only):**
+  ```powershell
+  $env:LOCAL_ONLY = '1'; $env:DISABLE_TUNNEL = '1'
+  irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
+  ```
+- **Inspect installer before running:**
+  ```powershell
+  curl.exe -fSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 -o install-windows.ps1
+  notepad install-windows.ps1
+  .\install-windows.ps1
+  ```
+- **Verify release binary provenance with GitHub CLI:**
+  ```bash
+  gh attestation verify moviebox-stremio-addon-windows-x86_64.exe --repo Boss17536/moviebox-stremio-addon
+  ```
+
+</details>
+
+### Contributing & Roadmap
+
+Contributions, bug reports, and performance PRs are welcome! Read **[`CONTRIBUTING.md`](CONTRIBUTING.md)** to get started, or browse open [Issues](https://github.com/Boss17536/moviebox-stremio-addon/issues) labeled `good first issue`, `help wanted`, `performance`, or `rust`.
+
+**Planned Roadmap:**
+- Interactive web configuration UI for audio language, resolution caps, and provider toggles
+- Expanded provider health diagnostics and automated benchmark regression tracking
+- Smarter codec/device profiles for Smart TVs and browser players
+
+### Compatibility, License & Disclaimer
+
+- **Player & Codec Compatibility**: Streams packaged as **`MKV`**, **`HEVC` (H.265)**, or **`EAC3` / `DTS` / `TrueHD`** are tagged with `behaviorHints.notWebReady: true` (`Ext/HW` badge). They **will not play in Stremio Web's browser HTML5 player** and may fail on some Smart TV web players. Use **Stremio Desktop**, **Stremio Android**, or an external player (**VLC** / **mpv** / **ExoPlayer**) for full codec support.
+- **License**: Released under the **[MIT License](LICENSE)**.
+- **Disclaimer**: This software is a self-hosted indexing and streaming proxy tool provided for educational and personal use. You are solely responsible for how you deploy and configure it in your jurisdiction.
