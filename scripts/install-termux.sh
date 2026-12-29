@@ -341,60 +341,54 @@ is_lan_ip() {
 }
 detect_lan_ip() {
   local ip=""
-  # 1. Termux:API (works even on strict Android 11-16 when Termux:API is installed)
+  # 1. Termux:API (always Wi-Fi specifically, never cellular rmnet)
   if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
     ip="$(termux-wifi-connectioninfo 2>/dev/null | sed -n 's/.*"ip"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n1 || true)"
     is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  # 2. iproute2 / Android /system/bin/ip
+  # 2. iproute2 / Android /system/bin/ip -- prefer Wi-Fi/LAN interfaces FIRST; never pick rmnet/tun/ccmni
   local ip_bin=""
   for cand in "$(command -v ip 2>/dev/null || true)" /system/bin/ip; do
     [ -n "$cand" ] && [ -x "$cand" ] && { ip_bin="$cand"; break; }
   done
   if [ -n "$ip_bin" ]; then
-    ip="$("$ip_bin" -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
-    is_lan_ip "$ip" && { echo "$ip"; return 0; }
-    for iface in wlan0 wlan1 swlan0 eth0; do
+    for iface in wlan0 wlan1 ap0 swlan0 eth0; do
       ip="$("$ip_bin" -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1 || true)"
       is_lan_ip "$ip" && { echo "$ip"; return 0; }
     done
-    ip="$("$ip_bin" -4 addr show 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | grep -E '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' | head -n1 || true)"
-    is_lan_ip "$ip" && { echo "$ip"; return 0; }
+    local rline rdev
+    rline="$("$ip_bin" -4 route get 1.1.1.1 2>/dev/null | head -n1 || true)"
+    rdev="$(echo "$rline" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+    case "$rdev" in
+      rmnet*|ccmni*|pdp*|tun*|ppp*|clat*|v4-*) ;;
+      *)
+        ip="$(echo "$rline" | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+        is_lan_ip "$ip" && { echo "$ip"; return 0; }
+        ;;
+    esac
   fi
-  # 3. ifconfig (net-tools / busybox / toybox)
+  # 3. ifconfig (net-tools / busybox / toybox) -- Wi-Fi/LAN interfaces only
   local ifc_bin=""
   for cand in "$(command -v ifconfig 2>/dev/null || true)" /system/bin/ifconfig; do
     [ -n "$cand" ] && [ -x "$cand" ] && { ifc_bin="$cand"; break; }
   done
   if [ -n "$ifc_bin" ]; then
-    for iface in wlan0 wlan1 swlan0 eth0; do
+    for iface in wlan0 wlan1 ap0 swlan0 eth0; do
       ip="$("$ifc_bin" "$iface" 2>/dev/null | awk '/inet /{print $2; exit}' | sed 's/^addr://' || true)"
       is_lan_ip "$ip" && { echo "$ip"; return 0; }
     done
-    ip="$("$ifc_bin" 2>/dev/null | awk '/inet /{print $2}' | sed 's/^addr://' | grep -E '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' | head -n1 || true)"
-    is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  # 4. Android system properties (legacy Wi-Fi DHCP property)
+  # 4. Android system properties (Wi-Fi DHCP IP only)
   if command -v getprop >/dev/null 2>&1; then
     ip="$(getprop dhcp.wlan0.ipaddress 2>/dev/null | tr -d '\r ' || true)"
     is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  # 5. hostname -I
-  if command -v hostname >/dev/null 2>&1; then
-    ip="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' | head -n1 || true)"
-    is_lan_ip "$ip" && { echo "$ip"; return 0; }
-  fi
-  # 6. UDP getsockname() via python3/python/node if already installed (bypasses Android netlink blocks)
-  for py in python3 python; do
-    if command -v "$py" >/dev/null 2>&1; then
-      ip="$("$py" -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('1.1.1.1',80)); print(s.getsockname()[0]); s.close()" 2>/dev/null || true)"
-      is_lan_ip "$ip" && { echo "$ip"; return 0; }
-    fi
-  done
+  # 5. node networkInterfaces() -- skip rmnet/ccmni/tun/ppp/clat/lo
   if command -v node >/dev/null 2>&1; then
-    ip="$(node -e "const os=require('os'); for (const list of Object.values(os.networkInterfaces())) for (const a of list||[]) if (a.family==='IPv4'&&!a.internal&&/^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) {console.log(a.address); process.exit(0)}" 2>/dev/null || true)"
+    ip="$(node -e "const os=require('os'); for (const [n,list] of Object.entries(os.networkInterfaces())) { if (/^(rmnet|ccmni|pdp|tun|ppp|clat|v4-|lo)/i.test(n)) continue; for (const a of list||[]) if (a.family==='IPv4'&&!a.internal&&/^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) {console.log(a.address); process.exit(0)} }" 2>/dev/null || true)"
     is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
+  # Note: deliberately avoid blind UDP getsockname('1.1.1.1') / hostname -I so mobile-data 172.x/10.x CGNAT IPs are never mislabeled as Wi-Fi LAN.
   return 0
 }
 read_tunnel_url() {
@@ -511,8 +505,8 @@ show_summary() {
       echo " Home Wi-Fi LAN (Same Wi-Fi)    : http://${lan_ip}:${PORT}${BASE_PREFIX}/manifest.json"
       echo "                                  (Use on same Wi-Fi in Nuvio/HTTP clients; use HTTPS link above for Stremio TV/Web)"
     else
-      echo " Home Wi-Fi LAN (Same Wi-Fi)    : http://<PHONE-WIFI-IP>:${PORT}${BASE_PREFIX}/manifest.json"
-      echo "                                  (Connect to Wi-Fi; find IP in Settings -> Wi-Fi -> network details)"
+      echo " Home Wi-Fi LAN (Same Wi-Fi)    : Connect phone to Wi-Fi first (or use HTTPS link above)"
+      echo "                                  (Once on Wi-Fi, run: addon status   to print http://<WIFI-IP>:${PORT}/...)"
     fi
   fi
   echo " Health Check                   : ${HEALTH_URL}"
