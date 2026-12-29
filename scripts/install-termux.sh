@@ -330,24 +330,72 @@ is_true() {
     *) return 1 ;;
   esac
 }
+is_lan_ip() {
+  local ip="${1:-}"
+  case "$ip" in
+    192.168.*|10.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*)
+      echo "$ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+      ;;
+    *) return 1 ;;
+  esac
+}
 detect_lan_ip() {
   local ip=""
+  # 1. Termux:API (works even on strict Android 11-16 when Termux:API is installed)
   if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
     ip="$(termux-wifi-connectioninfo 2>/dev/null | sed -n 's/.*"ip"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n1 || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
-    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  # 2. iproute2 / Android /system/bin/ip
+  local ip_bin=""
+  for cand in "$(command -v ip 2>/dev/null || true)" /system/bin/ip; do
+    [ -n "$cand" ] && [ -x "$cand" ] && { ip_bin="$cand"; break; }
+  done
+  if [ -n "$ip_bin" ]; then
+    ip="$("$ip_bin" -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
+    for iface in wlan0 wlan1 swlan0 eth0; do
+      ip="$("$ip_bin" -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1 || true)"
+      is_lan_ip "$ip" && { echo "$ip"; return 0; }
+    done
+    ip="$("$ip_bin" -4 addr show 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | grep -E '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' | head -n1 || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
-    ip="$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1 || true)"
+  # 3. ifconfig (net-tools / busybox / toybox)
+  local ifc_bin=""
+  for cand in "$(command -v ifconfig 2>/dev/null || true)" /system/bin/ifconfig; do
+    [ -n "$cand" ] && [ -x "$cand" ] && { ifc_bin="$cand"; break; }
+  done
+  if [ -n "$ifc_bin" ]; then
+    for iface in wlan0 wlan1 swlan0 eth0; do
+      ip="$("$ifc_bin" "$iface" 2>/dev/null | awk '/inet /{print $2; exit}' | sed 's/^addr://' || true)"
+      is_lan_ip "$ip" && { echo "$ip"; return 0; }
+    done
+    ip="$("$ifc_bin" 2>/dev/null | awk '/inet /{print $2}' | sed 's/^addr://' | grep -E '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' | head -n1 || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  if [ -z "$ip" ] && command -v ifconfig >/dev/null 2>&1; then
-    ip="$(ifconfig wlan0 2>/dev/null | awk '/inet /{print $2; exit}' | sed 's/^addr://' || true)"
+  # 4. Android system properties (legacy Wi-Fi DHCP property)
+  if command -v getprop >/dev/null 2>&1; then
+    ip="$(getprop dhcp.wlan0.ipaddress 2>/dev/null | tr -d '\r ' || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
-    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  # 5. hostname -I
+  if command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' | head -n1 || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  echo "$ip"
+  # 6. UDP getsockname() via python3/python/node if already installed (bypasses Android netlink blocks)
+  for py in python3 python; do
+    if command -v "$py" >/dev/null 2>&1; then
+      ip="$("$py" -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('1.1.1.1',80)); print(s.getsockname()[0]); s.close()" 2>/dev/null || true)"
+      is_lan_ip "$ip" && { echo "$ip"; return 0; }
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    ip="$(node -e "const os=require('os'); for (const list of Object.values(os.networkInterfaces())) for (const a of list||[]) if (a.family==='IPv4'&&!a.internal&&/^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) {console.log(a.address); process.exit(0)}" 2>/dev/null || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
+  fi
+  return 0
 }
 read_tunnel_url() {
   if [ -f "${TUNNEL_LOG}" ]; then
@@ -458,8 +506,14 @@ show_summary() {
     fi
   fi
   echo " This Phone URL (Stremio/Nuvio) : ${LOCAL_BASE}/manifest.json"
-  if [ -n "${lan_ip}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
-    echo " Home Wi-Fi LAN (Nuvio/HTTP)    : http://${lan_ip}:${PORT}${BASE_PREFIX}/manifest.json"
+  if [ "${BIND_ADDR}" = "0.0.0.0" ]; then
+    if [ -n "${lan_ip}" ]; then
+      echo " Home Wi-Fi LAN (Same Wi-Fi)    : http://${lan_ip}:${PORT}${BASE_PREFIX}/manifest.json"
+      echo "                                  (Use on same Wi-Fi in Nuvio/HTTP clients; use HTTPS link above for Stremio TV/Web)"
+    else
+      echo " Home Wi-Fi LAN (Same Wi-Fi)    : http://<PHONE-WIFI-IP>:${PORT}${BASE_PREFIX}/manifest.json"
+      echo "                                  (Connect to Wi-Fi; find IP in Settings -> Wi-Fi -> network details)"
+    fi
   fi
   echo " Health Check                   : ${HEALTH_URL}"
   echo " Logs                           : ${ADDON_LOG}"
