@@ -360,19 +360,27 @@ detect_lan_ip() {
     rline="$("$ip_bin" -4 route get 1.1.1.1 2>/dev/null | head -n1 || true)"
     rdev="$(echo "$rline" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
     case "$rdev" in
-      rmnet*|ccmni*|pdp*|tun*|ppp*|clat*|v4-*) ;;
+      rmnet*|ccmni*|pdp*|tun*|ppp*|clat*|vgate*|v4-*) ;;
       *)
         ip="$(echo "$rline" | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
         is_lan_ip "$ip" && { echo "$ip"; return 0; }
         ;;
     esac
   fi
-  # 3. ifconfig (net-tools / busybox / toybox) -- Wi-Fi/LAN interfaces only
+  # 3. ifconfig (net-tools / busybox / toybox) -- on Android 14+ Termux, bare `ifconfig` works via SIOCGIFCONF
+  #    even when `ifconfig wlan0` fails due to /proc/net/dev SELinux restrictions. Parse by block and pick Wi-Fi/LAN only.
   local ifc_bin=""
   for cand in "$(command -v ifconfig 2>/dev/null || true)" /system/bin/ifconfig; do
     [ -n "$cand" ] && [ -x "$cand" ] && { ifc_bin="$cand"; break; }
   done
   if [ -n "$ifc_bin" ]; then
+    ip="$("$ifc_bin" 2>/dev/null | awk '
+      /^[^[:space:]]/ { iface=$1; sub(/:$/, "", iface); next }
+      /inet / && iface ~ /^(wlan|ap|swlan|eth)[0-9]/ {
+        ip=$2; sub(/^addr:/, "", ip); print ip; exit
+      }
+    ' || true)"
+    is_lan_ip "$ip" && { echo "$ip"; return 0; }
     for iface in wlan0 wlan1 ap0 swlan0 eth0; do
       ip="$("$ifc_bin" "$iface" 2>/dev/null | awk '/inet /{print $2; exit}' | sed 's/^addr://' || true)"
       is_lan_ip "$ip" && { echo "$ip"; return 0; }
@@ -383,9 +391,9 @@ detect_lan_ip() {
     ip="$(getprop dhcp.wlan0.ipaddress 2>/dev/null | tr -d '\r ' || true)"
     is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
-  # 5. node networkInterfaces() -- skip rmnet/ccmni/tun/ppp/clat/lo
+  # 5. node networkInterfaces() -- skip rmnet/ccmni/tun/ppp/clat/vgate/lo
   if command -v node >/dev/null 2>&1; then
-    ip="$(node -e "const os=require('os'); for (const [n,list] of Object.entries(os.networkInterfaces())) { if (/^(rmnet|ccmni|pdp|tun|ppp|clat|v4-|lo)/i.test(n)) continue; for (const a of list||[]) if (a.family==='IPv4'&&!a.internal&&/^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) {console.log(a.address); process.exit(0)} }" 2>/dev/null || true)"
+    ip="$(node -e "const os=require('os'); for (const [n,list] of Object.entries(os.networkInterfaces())) { if (/^(rmnet|ccmni|pdp|tun|ppp|clat|vgate|v4-|lo)/i.test(n)) continue; for (const a of list||[]) if (a.family==='IPv4'&&!a.internal&&/^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) {console.log(a.address); process.exit(0)} }" 2>/dev/null || true)"
     is_lan_ip "$ip" && { echo "$ip"; return 0; }
   fi
   # Note: deliberately avoid blind UDP getsockname('1.1.1.1') / hostname -I so mobile-data 172.x/10.x CGNAT IPs are never mislabeled as Wi-Fi LAN.
