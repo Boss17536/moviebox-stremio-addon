@@ -26,14 +26,20 @@ else
 fi
 URL_FILE="${INSTALL_DIR}/current-url.txt"
 TUNNEL_LOG="${INSTALL_DIR}/tunnel.log"
+ADDON_LOG="${INSTALL_DIR}/addon.log"
+ADDON_PID_FILE="${INSTALL_DIR}/addon.pid"
+TUNNEL_PID_FILE="${INSTALL_DIR}/tunnel.pid"
 
 echo "[*] Acquiring Termux wake lock..."
 termux-wake-lock </dev/null >/dev/null 2>&1 || true
 
-# Install only truly missing packages (no openssl-tool or tmux needed)
+# Install only truly missing packages (include ca-certificates for HTTPS/cloudflared on Termux)
 MISSING_PKGS=()
 command -v curl >/dev/null 2>&1 || MISSING_PKGS+=(curl)
 command -v tar >/dev/null 2>&1 || MISSING_PKGS+=(tar)
+if [ ! -f "${PREFIX:-/data/data/com.termux/files/usr}/etc/tls/cert.pem" ] && [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
+  MISSING_PKGS+=(ca-certificates)
+fi
 if [ "${ENABLE_TUNNEL}" = "1" ] && ! command -v cloudflared >/dev/null 2>&1; then
   MISSING_PKGS+=(cloudflared)
 fi
@@ -50,16 +56,33 @@ fi
 mkdir -p "${INSTALL_DIR}/data"
 cd "${INSTALL_DIR}"
 
+kill_pid_file() {
+  local f="$1"
+  if [ -f "${f}" ]; then
+    local pid
+    pid="$(tr -d ' \r\n' < "${f}" 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+      sleep 0.3
+      kill -9 "${pid}" 2>/dev/null || true
+    fi
+    rm -f "${f}"
+  fi
+}
+
 echo "[*] Stopping any existing addon instance (keeping active tunnel alive unless NEW_TUNNEL=1)..."
-pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
+kill_pid_file "${ADDON_PID_FILE}"
 if command -v tmux >/dev/null 2>&1; then
   tmux kill-session -t moviebox-addon 2>/dev/null || true
 fi
+pkill -x moviebox-stremio-addon 2>/dev/null || true
+
 if [ "${ENABLE_TUNNEL}" = "0" ] || [ "${NEW_TUNNEL:-0}" = "1" ]; then
-  pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:" 2>/dev/null || true
+  kill_pid_file "${TUNNEL_PID_FILE}"
   if command -v tmux >/dev/null 2>&1; then
     tmux kill-session -t moviebox-tunnel 2>/dev/null || true
   fi
+  pkill -x cloudflared 2>/dev/null || true
 fi
 
 echo "[*] Downloading latest Android aarch64 release..."
@@ -91,7 +114,7 @@ if [ -f "${INSTALL_DIR}/.env" ]; then
     sed -i 's/^BIND_ADDR=127\.0\.0\.1$/BIND_ADDR=0.0.0.0/' "${INSTALL_DIR}/.env"
     echo "[*] Updated BIND_ADDR to 0.0.0.0 for Home Wi-Fi / LAN access"
   fi
-  SECRET_KEY="$(grep -E '(^|[^A-Za-z0-9_])SECRET_KEY=' "${INSTALL_DIR}/.env" | tail -n1 | sed 's/.*SECRET_KEY=//' | tr -d '\r"'\''')"
+  SECRET_KEY="$(grep -E '(^|[^A-Za-z0-9_])SECRET_KEY=' "${INSTALL_DIR}/.env" | tail -n1 | sed 's/.*SECRET_KEY=//' | tr -d '\r"'\'' ')"
 else
   if command -v openssl >/dev/null 2>&1; then
     SECRET_KEY="$(openssl rand -hex 32)"
@@ -117,71 +140,154 @@ else
   echo "disabled" > "${INSTALL_DIR}/.no-tunnel"
 fi
 
-# Create reusable background start & stop scripts with auto-restart watchdog
-cat > "${START_SCRIPT}" <<EOF
+# Create reusable background start & stop scripts (separate addon vs tunnel, PID-file tracked, no pkill -f self-match)
+cat > "${START_SCRIPT}" <<'EOF'
 #!/data/data/com.termux/files/usr/bin/bash
-INSTALL_DIR="${INSTALL_DIR}"
-TUNNEL_LOG="${TUNNEL_LOG}"
-URL_FILE="${URL_FILE}"
-ENABLE_TUNNEL="${ENABLE_TUNNEL}"
-if [ -f "\${INSTALL_DIR}/.no-tunnel" ]; then ENABLE_TUNNEL="0"; fi
-
-termux-wake-lock </dev/null >/dev/null 2>&1 || true
-cd "\${INSTALL_DIR}" || exit 1
+INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${INSTALL_DIR}/.env"
+TUNNEL_LOG="${INSTALL_DIR}/tunnel.log"
+ADDON_LOG="${INSTALL_DIR}/addon.log"
+ADDON_PID_FILE="${INSTALL_DIR}/addon.pid"
+TUNNEL_PID_FILE="${INSTALL_DIR}/tunnel.pid"
+URL_FILE="${INSTALL_DIR}/current-url.txt"
+MODE="${1:-all}"
 
 read_env() {
-  grep -E "(^|[^A-Za-z0-9_])\$1=" "\${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | sed "s/.*\$1=//" | tr -d '\r"'\'' '
+  grep -E "(^|[^A-Za-z0-9_])$1=" "${ENV_FILE}" 2>/dev/null | tail -n1 | sed "s/.*$1=//" | tr -d '\r"'\'' ' || true
 }
-SECRET_KEY="\$(read_env SECRET_KEY)"
-PORT="\$(read_env PORT)"; PORT="\${PORT:-7000}"
-
-# Stop duplicates cleanly
-pkill -f "\${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
-pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:\${PORT}" 2>/dev/null || true
-if command -v tmux >/dev/null 2>&1; then
-  tmux kill-session -t moviebox-addon 2>/dev/null || true
-  tmux kill-session -t moviebox-tunnel 2>/dev/null || true
-  tmux new-session -d -s moviebox-addon "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done"
-else
-  nohup bash -c "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done" </dev/null >/dev/null 2>&1 &
-fi
-
-rm -f "\${TUNNEL_LOG}"
-if [ "\${ENABLE_TUNNEL}" = "1" ] && command -v cloudflared >/dev/null 2>&1; then
-  if command -v tmux >/dev/null 2>&1; then
-    tmux new-session -d -s moviebox-tunnel "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:\${PORT} > '\${TUNNEL_LOG}' 2>&1; sleep 5; done"
-  else
-    nohup bash -c "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:\${PORT} > '\${TUNNEL_LOG}' 2>&1; sleep 5; done" </dev/null >/dev/null 2>&1 &
-  fi
-fi
-
-(
-  for _ in \$(seq 1 40); do
-    if [ -f "\${TUNNEL_LOG}" ]; then
-      URL="\$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "\${TUNNEL_LOG}" 2>/dev/null | head -n1 || true)"
-      if [ -n "\${URL}" ]; then
-        echo "\${URL}/\${SECRET_KEY}/manifest.json" > "\${URL_FILE}"
-        break
-      fi
+pid_alive() {
+  local f="$1"
+  [ -f "${f}" ] || return 1
+  local pid
+  pid="$(tr -d ' \r\n' < "${f}" 2>/dev/null || true)"
+  [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+stop_pid_file() {
+  local f="$1"
+  if [ -f "${f}" ]; then
+    local pid
+    pid="$(tr -d ' \r\n' < "${f}" 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+      sleep 0.2
+      kill -9 "${pid}" 2>/dev/null || true
     fi
-    sleep 0.5
-  done
-) </dev/null >/dev/null 2>&1 &
+    rm -f "${f}"
+  fi
+}
+
+SECRET_KEY="$(read_env SECRET_KEY)"
+PORT="$(read_env PORT)"; PORT="${PORT:-7000}"
+ENABLE_TUNNEL=1
+if [ "${DISABLE_TUNNEL:-0}" = "1" ] || [ -f "${INSTALL_DIR}/.no-tunnel" ] || ! command -v cloudflared >/dev/null 2>&1; then
+  ENABLE_TUNNEL=0
+fi
+
+termux-wake-lock </dev/null >/dev/null 2>&1 || true
+cd "${INSTALL_DIR}" || exit 1
+
+start_addon_proc() {
+  stop_pid_file "${ADDON_PID_FILE}"
+  if command -v tmux >/dev/null 2>&1 && [ -z "${NO_TMUX:-}" ]; then
+    tmux kill-session -t moviebox-addon 2>/dev/null || true
+    tmux new-session -d -s moviebox-addon "cd '${INSTALL_DIR}' && echo \$\$ > '${ADDON_PID_FILE}' && while true; do ./moviebox-stremio-addon >> '${ADDON_LOG}' 2>&1; sleep 3; done"
+  else
+    nohup bash -c "cd '${INSTALL_DIR}' && echo \$\$ > '${ADDON_PID_FILE}' && while true; do ./moviebox-stremio-addon >> '${ADDON_LOG}' 2>&1; sleep 3; done" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+start_tunnel_proc() {
+  local proto="${1:-default}"
+  stop_pid_file "${TUNNEL_PID_FILE}"
+  if command -v tmux >/dev/null 2>&1 && [ -z "${NO_TMUX:-}" ]; then
+    tmux kill-session -t moviebox-tunnel 2>/dev/null || true
+  fi
+  rm -f "${TUNNEL_LOG}"
+  local cf_args="tunnel --no-autoupdate --url http://127.0.0.1:${PORT}"
+  if [ "${proto}" = "http2" ]; then
+    cf_args="tunnel --no-autoupdate --edge-ip-version 4 --protocol http2 --url http://127.0.0.1:${PORT}"
+  fi
+  if command -v tmux >/dev/null 2>&1 && [ -z "${NO_TMUX:-}" ]; then
+    tmux new-session -d -s moviebox-tunnel "echo \$\$ > '${TUNNEL_PID_FILE}' && while true; do cloudflared ${cf_args} > '${TUNNEL_LOG}' 2>&1; sleep 5; done"
+  else
+    nohup bash -c "echo \$\$ > '${TUNNEL_PID_FILE}' && while true; do cloudflared ${cf_args} > '${TUNNEL_LOG}' 2>&1; sleep 5; done" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+case "${MODE}" in
+  addon)
+    start_addon_proc
+    ;;
+  tunnel)
+    if [ "${ENABLE_TUNNEL}" = "1" ]; then
+      start_tunnel_proc default
+    fi
+    ;;
+  tunnel-http2)
+    if [ "${ENABLE_TUNNEL}" = "1" ]; then
+      start_tunnel_proc http2
+    fi
+    ;;
+  all)
+    if ! pid_alive "${ADDON_PID_FILE}"; then
+      start_addon_proc
+    fi
+    if [ "${ENABLE_TUNNEL}" = "1" ] && ! pid_alive "${TUNNEL_PID_FILE}"; then
+      start_tunnel_proc default
+    fi
+    ;;
+esac
 EOF
 chmod +x "${START_SCRIPT}"
 
-cat > "${STOP_SCRIPT}" <<EOF
+cat > "${STOP_SCRIPT}" <<'EOF'
 #!/data/data/com.termux/files/usr/bin/bash
-INSTALL_DIR="${INSTALL_DIR}"
-PORT="\$(grep -E '(^|[^A-Za-z0-9_])PORT=' "\${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | sed 's/.*PORT=//' | tr -d '\r"'\'' ')"
-PORT="\${PORT:-7000}"
-if command -v tmux >/dev/null 2>&1; then
-  tmux kill-session -t moviebox-addon 2>/dev/null || true
-  tmux kill-session -t moviebox-tunnel 2>/dev/null || true
+INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ADDON_PID_FILE="${INSTALL_DIR}/addon.pid"
+TUNNEL_PID_FILE="${INSTALL_DIR}/tunnel.pid"
+MODE="${1:-all}"
+
+kill_tree() {
+  local f="$1"
+  if [ -f "${f}" ]; then
+    local pid
+    pid="$(tr -d ' \r\n' < "${f}" 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      # Kill child processes spawned by the watchdog shell, then the watchdog itself
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -P "${pid}" 2>/dev/null || true
+      fi
+      kill "${pid}" 2>/dev/null || true
+      sleep 0.2
+      kill -9 "${pid}" 2>/dev/null || true
+    fi
+    rm -f "${f}"
+  fi
+}
+
+if [ "${MODE}" = "all" ] || [ "${MODE}" = "addon" ]; then
+  if command -v tmux >/dev/null 2>&1 && [ -z "${NO_TMUX:-}" ]; then
+    tmux kill-session -t moviebox-addon 2>/dev/null || true
+  fi
+  kill_tree "${ADDON_PID_FILE}"
+  if command -v pkill >/dev/null 2>&1 && [ -z "${ADDON_TEST_MODE:-}" ]; then
+    pkill -x moviebox-stremio-addon 2>/dev/null || true
+  fi
 fi
-pkill -f "\${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
-pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:\${PORT}" 2>/dev/null || true
-echo "[OK] Stopped MovieBox Stremio Addon and tunnel."
+
+if [ "${MODE}" = "all" ] || [ "${MODE}" = "tunnel" ]; then
+  if command -v tmux >/dev/null 2>&1 && [ -z "${NO_TMUX:-}" ]; then
+    tmux kill-session -t moviebox-tunnel 2>/dev/null || true
+  fi
+  kill_tree "${TUNNEL_PID_FILE}"
+  if command -v pkill >/dev/null 2>&1 && [ -z "${ADDON_TEST_MODE:-}" ]; then
+    pkill -x cloudflared 2>/dev/null || true
+  fi
+fi
+
+if [ "${MODE}" = "all" ]; then
+  echo "[OK] Stopped MovieBox Stremio Addon and tunnel."
+fi
 EOF
 chmod +x "${STOP_SCRIPT}"
 
@@ -195,6 +301,7 @@ STOP_SCRIPT="${INSTALL_DIR}/stop.sh"
 TUNNEL_LOG="${INSTALL_DIR}/tunnel.log"
 URL_FILE="${INSTALL_DIR}/current-url.txt"
 ADDON_LOG="${INSTALL_DIR}/addon.log"
+TUNNEL_PID_FILE="${INSTALL_DIR}/tunnel.pid"
 
 read_env() {
   grep -E "(^|[^A-Za-z0-9_])$1=" "${ENV_FILE}" 2>/dev/null | tail -n1 | sed "s/.*$1=//" | tr -d '\r"'\'' ' || true
@@ -225,11 +332,20 @@ is_true() {
 }
 detect_lan_ip() {
   local ip=""
-  if command -v ip >/dev/null 2>&1; then
-    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+  if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
+    ip="$(termux-wifi-connectioninfo 2>/dev/null | sed -n 's/.*"ip"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n1 || true)"
+  fi
+  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1 || true)"
   fi
   if [ -z "$ip" ] && command -v ifconfig >/dev/null 2>&1; then
-    ip="$(ifconfig wlan0 2>/dev/null | awk '/inet /{print $2; exit}' | sed 's/^addr://')"
+    ip="$(ifconfig wlan0 2>/dev/null | awk '/inet /{print $2; exit}' | sed 's/^addr://' || true)"
+  fi
+  if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   fi
   echo "$ip"
 }
@@ -261,18 +377,40 @@ fi
 is_healthy() {
   curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1
 }
+pid_alive() {
+  local f="$1"
+  [ -f "${f}" ] || return 1
+  local pid
+  pid="$(tr -d ' \r\n' < "${f}" 2>/dev/null || true)"
+  [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
 tunnel_running() {
-  pgrep -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:${PORT}" >/dev/null 2>&1
+  if pid_alive "${TUNNEL_PID_FILE}"; then
+    return 0
+  fi
+  command -v pgrep >/dev/null 2>&1 && pgrep -x cloudflared >/dev/null 2>&1
 }
 
 tunnel_dns_ready() {
-  local host
+  local host resp
   host="$(echo "$1" | sed -E 's|^https?://([^/]+).*|\1|')"
-  curl -fsS --max-time 4 -H "Accept: application/dns-json" \
-    "https://cloudflare-dns.com/dns-query?name=${host}&type=A" 2>/dev/null \
-    | grep -q '"Status":0' && curl -fsS --max-time 4 -H "Accept: application/dns-json" \
-    "https://cloudflare-dns.com/dns-query?name=${host}&type=A" 2>/dev/null \
-    | grep -q '"Answer"'
+  resp="$(curl -fsS --max-time 3 -H "Accept: application/dns-json" \
+    "https://cloudflare-dns.com/dns-query?name=${host}&type=A" 2>/dev/null || true)"
+  echo "${resp}" | grep -q '"Status":0' && echo "${resp}" | grep -q '"Answer"'
+}
+
+wait_for_tunnel_url() {
+  local max_ticks="$1"
+  local url=""
+  for _ in $(seq 1 "${max_ticks}"); do
+    url="$(read_tunnel_url)"
+    if [ -n "${url}" ]; then
+      echo "${url}"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
 }
 
 show_summary() {
@@ -282,8 +420,8 @@ show_summary() {
   if [ "${ENABLE_TUNNEL}" = "1" ] && tunnel_running; then
     turl="$(read_tunnel_url)"
     if [ -n "${turl}" ] && tunnel_dns_ready "${turl}"; then
-      if curl -fsS --max-time 4 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1 \
-        || curl -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 4 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1; then
+      if curl -fsS --max-time 3 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1 \
+        || curl -fsS --doh-url https://cloudflare-dns.com/dns-query --max-time 3 "${turl}${BASE_PREFIX}/health" >/dev/null 2>&1; then
         tver=1
       fi
     fi
@@ -294,6 +432,10 @@ show_summary() {
   echo "============================================================"
   echo " MovieBox Stremio Addon: ${healthy} (${BIND_ADDR}:${PORT})"
   echo " Mode: ULTRA_FAST_MODE=${ULTRA_FAST} | DIRECT_LINK_MODE=${DIRECT_MODE} | PUBLIC_MODE=${PUBLIC_MODE}"
+  if ! is_healthy && [ -s "${ADDON_LOG}" ]; then
+    echo " [!] Last addon.log lines:"
+    tail -n 5 "${ADDON_LOG}" | sed 's/^/     /'
+  fi
   if [ -n "${turl}" ]; then
     echo ""
     echo " [BEST] Universal HTTPS URL (Stremio & Nuvio on Phone, TV, PC):"
@@ -304,10 +446,16 @@ show_summary() {
       echo "   (If it fails to load, wait ~1-3 min for Cloudflare DNS; check: addon status)"
     fi
     echo ""
+  elif [ "${ENABLE_TUNNEL}" = "1" ] && ! command -v cloudflared >/dev/null 2>&1; then
+    echo " [!] cloudflared is not installed. Run: pkg install -y cloudflared"
   elif [ "${ENABLE_TUNNEL}" = "1" ] && ! tunnel_running; then
     echo " [!] Tunnel is stopped. Run: addon"
   elif [ "${ENABLE_TUNNEL}" = "1" ]; then
     echo " [!] Tunnel URL not ready yet. Check: ${TUNNEL_LOG}"
+    if [ -s "${TUNNEL_LOG}" ]; then
+      echo "     Last tunnel.log lines:"
+      tail -n 5 "${TUNNEL_LOG}" | sed 's/^/     /'
+    fi
   fi
   echo " This Phone URL (Stremio/Nuvio) : ${LOCAL_BASE}/manifest.json"
   if [ -n "${lan_ip}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
@@ -324,23 +472,37 @@ show_summary() {
 }
 
 do_start() {
-  if ! is_healthy || ( [ "${ENABLE_TUNNEL}" = "1" ] && ! tunnel_running ); then
-    echo "[*] Starting MovieBox Stremio Addon & HTTPS tunnel..."
-    bash "${START_SCRIPT}" </dev/null
+  if ! is_healthy; then
+    echo "[*] Starting MovieBox Stremio Addon..."
+    bash "${START_SCRIPT}" addon </dev/null
     for _ in $(seq 1 16); do
       is_healthy && break
       sleep 0.5
     done
-    if [ "${ENABLE_TUNNEL}" = "1" ]; then
+  fi
+  if [ "${ENABLE_TUNNEL}" = "1" ]; then
+    local existing_url=""
+    if tunnel_running; then
+      existing_url="$(read_tunnel_url)"
+    fi
+    if [ -z "${existing_url}" ]; then
+      if ! tunnel_running; then
+        echo "[*] Starting Cloudflare HTTPS Tunnel..."
+        bash "${START_SCRIPT}" tunnel </dev/null
+      fi
       echo "[*] Waiting for Cloudflare HTTPS Tunnel URL (~5s)..."
-      for _ in $(seq 1 40); do
-        t="$(read_tunnel_url)"
-        if [ -n "${t}" ]; then
+      if t="$(wait_for_tunnel_url 24)"; then
+        echo "${t}${BASE_PREFIX}/manifest.json" > "${URL_FILE}"
+      else
+        # Mobile carriers / 5G often drop UDP 7844 (QUIC); retry once over IPv4 + HTTP/2
+        echo "[*] Retrying Cloudflare Tunnel over IPv4 + HTTP/2 (mobile/5G friendly)..."
+        bash "${STOP_SCRIPT}" tunnel </dev/null
+        sleep 0.3
+        bash "${START_SCRIPT}" tunnel-http2 </dev/null
+        if t="$(wait_for_tunnel_url 24)"; then
           echo "${t}${BASE_PREFIX}/manifest.json" > "${URL_FILE}"
-          break
         fi
-        sleep 0.5
-      done
+      fi
     fi
   fi
   show_summary
@@ -349,12 +511,12 @@ do_start() {
 case "${1:-start}" in
   start) do_start ;;
   restart)
-    bash "${STOP_SCRIPT}" </dev/null
+    bash "${STOP_SCRIPT}" all </dev/null
     sleep 0.5
     do_start
     ;;
   stop)
-    bash "${STOP_SCRIPT}" </dev/null
+    bash "${STOP_SCRIPT}" all </dev/null
     ;;
   status|url)
     show_summary
@@ -369,20 +531,14 @@ case "${1:-start}" in
       set_env ULTRA_FAST_MODE true
       echo "[*] ULTRA_FAST_MODE -> true -- ON (VidRock + Vidora Prism + MovySX only)"
     fi
-    # Restart only the addon binary so the Cloudflare HTTPS URL stays intact
-    pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
-    sleep 1
-    for _ in $(seq 1 12); do
+    # Restart ONLY the addon server so the Cloudflare HTTPS URL stays intact
+    bash "${STOP_SCRIPT}" addon </dev/null
+    sleep 0.3
+    bash "${START_SCRIPT}" addon </dev/null
+    for _ in $(seq 1 16); do
       is_healthy && break
       sleep 0.5
     done
-    if ! is_healthy; then
-      bash "${START_SCRIPT}" </dev/null
-      for _ in $(seq 1 16); do
-        is_healthy && break
-        sleep 0.5
-      done
-    fi
     show_summary
     ;;
   logs)
@@ -414,13 +570,13 @@ if [ "${NO_BOOT:-0}" != "1" ]; then
 #!/data/data/com.termux/files/usr/bin/bash
 termux-wake-lock </dev/null >/dev/null 2>&1 || true
 sleep 5
-exec "${START_SCRIPT}"
+exec "${START_SCRIPT}" all
 EOF
   chmod +x "${BOOT_SCRIPT}"
   echo "[OK] Auto-start script saved for Termux:Boot at ${BOOT_SCRIPT}"
 fi
 
-# Add convenient shell helpers to ~/.bashrc (idempotent)
+# Add aliases + interactive auto-start on Termux launch (idempotent; opt out via ~/.no-autostart or $INSTALL_DIR/.no-autostart)
 BASHRC="${HOME}/.bashrc"
 if ! grep -q '# moviebox-stremio-addon helpers' "${BASHRC}" 2>/dev/null; then
   cat >> "${BASHRC}" <<EOF
@@ -433,9 +589,36 @@ alias mblog='${ADDON_SCRIPT} logs'
 EOF
 fi
 
+if [ "${NO_AUTOSTART:-0}" != "1" ] && ! grep -q '# moviebox-stremio-addon autostart' "${BASHRC}" 2>/dev/null; then
+  cat >> "${BASHRC}" <<EOF
+
+# moviebox-stremio-addon autostart
+if [ -z "\${MOVIEBOX_AUTOSTARTED:-}" ] && [ -z "\${TMUX:-}" ] && [ -x "${ADDON_SCRIPT}" ] && [ ! -f "${INSTALL_DIR}/.no-autostart" ]; then
+  case "\$-" in
+    *i*)
+      export MOVIEBOX_AUTOSTARTED=1
+      "${ADDON_SCRIPT}" start
+      ;;
+  esac
+fi
+EOF
+  echo "[OK] Enabled auto-start when opening Termux (disable: touch ${INSTALL_DIR}/.no-autostart)"
+fi
+
+# Ensure login shells also source ~/.bashrc
+BASH_PROFILE="${HOME}/.bash_profile"
+if [ ! -f "${BASH_PROFILE}" ] || ! grep -q '\.bashrc' "${BASH_PROFILE}" 2>/dev/null; then
+  cat >> "${BASH_PROFILE}" <<'EOF'
+
+# Source ~/.bashrc for interactive login shells
+[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+EOF
+fi
+
 bash "${ADDON_SCRIPT}" start
 echo ""
-echo " [TIP] Anytime the server stops or you need your links again, just type:  addon"
+echo " [TIP] Now whenever you open Termux, the server auto-starts and prints your links!"
+echo "       Or type 'addon' anytime (disable auto-start: touch ${INSTALL_DIR}/.no-autostart)."
 echo "       Termux:Boot : Install free 'Termux:Boot' from F-Droid & open it once to auto-start on reboot."
 echo "       Stay Alive  : Android Settings -> Apps -> Termux -> Battery -> Unrestricted"
 }
