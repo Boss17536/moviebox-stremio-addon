@@ -1,5 +1,160 @@
-use crate::cache::ResolvedStream;
+use crate::cache::{CachedImdbMeta, ResolvedStream};
+use crate::config::AppConfig;
 use serde::{Deserialize, Serialize};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::debug;
+
+static ENGLISH_FILTERED_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+const BANNED_NON_ENGLISH_TOKENS: &[&str] = &[
+    "hindi", "hin", "japanese", "jap", "japan", "ja", "jpn", "tamil", "telugu", "malayalam",
+    "kannada", "bengali", "marathi", "punjabi", "spanish", "latino", "french", "german",
+    "italian", "portuguese", "korean", "chinese", "mandarin", "cantonese", "thai", "turkish",
+    "russian", "arabic",
+];
+
+const BANNED_NON_ENGLISH_PHRASES: &[&str] = &[" hindi dub ", " hindi dubbed "];
+
+const ENGLISH_EXPLICIT_TOKENS: &[&str] = &["en", "eng", "english"];
+const ENGLISH_EXPLICIT_PHRASES: &[&str] = &[" eng dub ", " english dub ", " english audio "];
+
+/// Total streams dropped by the English-only audio guard since startup.
+pub fn english_filtered_dropped_count() -> u64 {
+    ENGLISH_FILTERED_DROPPED.load(Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnglishGuardClass {
+    English,
+    Unknown,
+    Banned,
+}
+
+fn classify_for_english_guard(stream: &ResolvedStream) -> EnglishGuardClass {
+    if stream.is_hindi {
+        return EnglishGuardClass::Banned;
+    }
+    // Single O(m) lowercase ASCII token pass over fast in-memory metadata fields (zero regex).
+    let mut padded = String::with_capacity(
+        stream.audio_language.len()
+            + stream.filename.as_deref().map_or(0, str::len)
+            + stream.provider.len()
+            + stream.format.len()
+            + 8,
+    );
+    padded.push(' ');
+    let mut has_banned_tok = false;
+    let mut has_english_tok = false;
+
+    for field in [
+        stream.audio_language.as_str(),
+        stream.filename.as_deref().unwrap_or(""),
+        stream.provider.as_str(),
+        stream.format.as_str(),
+    ] {
+        for tok in field
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+        {
+            let low = tok.to_ascii_lowercase();
+            if BANNED_NON_ENGLISH_TOKENS.contains(&low.as_str()) {
+                has_banned_tok = true;
+                break;
+            }
+            if ENGLISH_EXPLICIT_TOKENS.contains(&low.as_str()) {
+                has_english_tok = true;
+            }
+            padded.push_str(&low);
+            padded.push(' ');
+        }
+        if has_banned_tok {
+            return EnglishGuardClass::Banned;
+        }
+    }
+
+    if BANNED_NON_ENGLISH_PHRASES.iter().any(|p| padded.contains(p)) {
+        return EnglishGuardClass::Banned;
+    }
+    if has_english_tok || ENGLISH_EXPLICIT_PHRASES.iter().any(|p| padded.contains(p)) {
+        return EnglishGuardClass::English;
+    }
+    EnglishGuardClass::Unknown
+}
+
+/// Pure synchronous metadata check for whether a stream passes the strict English-only audio guard.
+/// Always rejects streams with explicit non-English markers (including Hindi+English dual audio).
+pub fn is_english_audio_allowed(
+    stream: &ResolvedStream,
+    _meta: Option<&CachedImdbMeta>,
+    config: &AppConfig,
+) -> bool {
+    if !config.english_audio_only {
+        return true;
+    }
+    classify_for_english_guard(stream) != EnglishGuardClass::Banned
+}
+
+/// Two-pass O(n) in-memory English-only audio guard run before ranking/formatting:
+/// 1) Prefer explicitly English streams (with zero banned non-English markers).
+/// 2) If none exist, keep unknown-language streams (with zero banned non-English markers).
+/// 3) Fail-safe: on any unexpected panic, return the original unfiltered list untouched.
+pub fn filter_english_audio_only(
+    streams: Vec<ResolvedStream>,
+    meta: Option<&CachedImdbMeta>,
+    config: &AppConfig,
+) -> Vec<ResolvedStream> {
+    if !config.english_audio_only || streams.is_empty() {
+        return streams;
+    }
+    let original_len = streams.len();
+    let plan = catch_unwind(AssertUnwindSafe(|| {
+        let mut english_indices = Vec::new();
+        let mut unknown_indices = Vec::new();
+        for (idx, s) in streams.iter().enumerate() {
+            if !is_english_audio_allowed(s, meta, config) {
+                continue;
+            }
+            match classify_for_english_guard(s) {
+                EnglishGuardClass::English => english_indices.push(idx),
+                EnglishGuardClass::Unknown => unknown_indices.push(idx),
+                EnglishGuardClass::Banned => {}
+            }
+        }
+        if !english_indices.is_empty() {
+            english_indices
+        } else {
+            unknown_indices
+        }
+    }));
+
+    match plan {
+        Ok(keep_indices) => {
+            let mut keep = vec![false; original_len];
+            for idx in keep_indices {
+                keep[idx] = true;
+            }
+            let out: Vec<ResolvedStream> = streams
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, s)| if keep[i] { Some(s) } else { None })
+                .collect();
+            let dropped = original_len.saturating_sub(out.len());
+            if dropped > 0 {
+                let total = ENGLISH_FILTERED_DROPPED.fetch_add(dropped as u64, Ordering::Relaxed)
+                    + dropped as u64;
+                debug!(
+                    "English-only guard dropped {dropped}/{original_len} streams (total={total})"
+                );
+            }
+            out
+        }
+        Err(_) => {
+            debug!("English-only guard recovered from unexpected panic; returning unfiltered list");
+            streams
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

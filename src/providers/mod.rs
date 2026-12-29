@@ -40,8 +40,8 @@ use crate::providers::miruro::MiruroClient;
 use crate::providers::moviebox::MovieBoxClient;
 use crate::providers::ollyembed::OllyEmbedClient;
 use crate::providers::ranking::{
-    filter_preferred_hindi_streams, format_stremio_stream_with_meta, is_english_subtitle,
-    is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
+    filter_english_audio_only, filter_preferred_hindi_streams, format_stremio_stream_with_meta,
+    is_english_subtitle, is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
     score_stream_for_webos_with_cap, sort_subtitles_english_first, StremioStream, StremioSubtitle,
 };
 use crate::user_config::{AudioPref, UserConfig};
@@ -316,6 +316,19 @@ impl ProviderHub {
         let filtered_streams = match user_cfg {
             Some(cfg) => cfg.filter_streams_post_cache(bundle.streams),
             None => bundle.streams,
+        };
+
+        // Strict O(n) in-memory English-only audio guard (runs after fetch, before ranking/output).
+        let apply_en_guard = self.config.english_audio_only
+            && !self.config.hindi_only
+            && match user_cfg {
+                None => true,
+                Some(cfg) => cfg.audio == AudioPref::English,
+            };
+        let filtered_streams = if apply_en_guard {
+            filter_english_audio_only(filtered_streams, meta.as_ref(), &self.config)
+        } else {
+            filtered_streams
         };
 
         let mut ranked = rank_streams_with_cap(

@@ -3046,6 +3046,89 @@ async fn test_security_gateway_blocks_ssrf_rebind_redirects_and_manifests() {
 }
 
 #[test]
+fn test_english_audio_only_guard_filters_non_english_and_prefers_english() {
+    use moviebox_stremio_addon::providers::ranking::{
+        english_filtered_dropped_count, filter_english_audio_only, is_english_audio_allowed,
+    };
+
+    let db_path = test_db_path("en_guard");
+    let mut cfg = AppConfig::for_test("en_guard_secret_1234567890", db_path.clone());
+    cfg.english_audio_only = true;
+
+    let mk = |lang: &str, filename: Option<&str>, is_hindi: bool, is_dual: bool, height: u32| {
+        ResolvedStream {
+            provider: "Vidora".to_string(),
+            url: format!("https://cdn.example.com/{lang}-{height}-{}.m3u8", filename.unwrap_or("x")),
+            format: "HLS".to_string(),
+            codec: "H.264".to_string(),
+            audio_codec: "AAC".to_string(),
+            audio_language: lang.to_string(),
+            is_hindi,
+            is_dual_audio: is_dual,
+            height,
+            file_size: None,
+            filename: filename.map(|s| s.to_string()),
+            referer: None,
+            origin: None,
+            user_agent: None,
+            cookie: None,
+            resource_id: None,
+            is_dash: false,
+            is_hls: true,
+            cdn_rank: 50,
+            known_size: None,
+        }
+    };
+
+    let s_en = mk("English", Some("Movie.2025.1080p.English.Dub.m3u8"), false, false, 1080);
+    let s_hi = mk("Hindi", Some("Movie.2025.1080p.Hindi.Dubbed.m3u8"), true, false, 1080);
+    let s_ja = mk("Japanese", Some("Anime.S01E01.1080p.JPN.m3u8"), false, false, 1080);
+    let s_dual_hi_en = mk("English", Some("Movie.2025.1080p.Hindi.English.Dual.m3u8"), false, true, 1080);
+    let s_unk = mk("Unknown", Some("Movie.2025.720p.WEB-DL.m3u8"), false, false, 720);
+    // Word-boundary check: "The Shining" / "Space" must NOT falsely match "hin" / "spa"
+    let s_shining_en = mk("English", Some("The.Shining.In.Space.1080p.m3u8"), false, false, 1080);
+
+    assert!(is_english_audio_allowed(&s_en, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_hi, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_ja, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_dual_hi_en, None, &cfg));
+    assert!(is_english_audio_allowed(&s_unk, None, &cfg));
+    assert!(is_english_audio_allowed(&s_shining_en, None, &cfg));
+
+    let before = english_filtered_dropped_count();
+    // 1. Mixed list: keeps ONLY explicitly English streams (drops Hindi, Japanese, Hindi+English, AND Unknown)
+    let out_mixed = filter_english_audio_only(
+        vec![s_hi.clone(), s_ja.clone(), s_dual_hi_en.clone(), s_unk.clone(), s_en.clone(), s_shining_en.clone()],
+        None,
+        &cfg,
+    );
+    assert_eq!(out_mixed.len(), 2);
+    assert!(out_mixed.iter().any(|s| s.url == s_en.url));
+    assert!(out_mixed.iter().any(|s| s.url == s_shining_en.url));
+    assert!(english_filtered_dropped_count() >= before + 4);
+
+    // 2. No explicitly English stream, clean Unknown exists -> keeps Unknown
+    let out_unk = filter_english_audio_only(vec![s_hi.clone(), s_ja.clone(), s_unk.clone()], None, &cfg);
+    assert_eq!(out_unk.len(), 1);
+    assert_eq!(out_unk[0].url, s_unk.url);
+
+    // 3. Only banned streams -> returns empty cleanly
+    let out_only_banned = filter_english_audio_only(vec![s_hi, s_ja, s_dual_hi_en], None, &cfg);
+    assert!(out_only_banned.is_empty());
+
+    // 4. Empty input -> returns empty cleanly
+    let out_empty = filter_english_audio_only(vec![], None, &cfg);
+    assert!(out_empty.is_empty());
+
+    // 5. Disabled flag -> passes everything through untouched
+    cfg.english_audio_only = false;
+    let out_off = filter_english_audio_only(vec![s_unk], None, &cfg);
+    assert_eq!(out_off.len(), 1);
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
 fn test_vidrock_aes256_ctr_decrypt_lane_filter_and_direct_link_safe() {
     use moviebox_stremio_addon::providers::is_direct_link_safe;
     use moviebox_stremio_addon::providers::vidrock::{

@@ -62,6 +62,7 @@ struct FileConfig {
     ultra_fast_mode: Option<bool>,
     remote_config_url: Option<String>,
     preferred_audio: Option<Vec<String>>,
+    english_audio_only: Option<bool>,
     hindi_only: Option<bool>,
     english_subtitles_only: Option<bool>,
     max_file_size_gb: Option<f64>,
@@ -144,6 +145,7 @@ pub struct AppConfig {
     pub ultra_fast_mode: bool,
     pub remote_config_url: Option<String>,
     pub preferred_audio: Vec<String>,
+    pub english_audio_only: bool,
     pub hindi_only: bool,
     pub english_subtitles_only: bool,
     pub max_file_size_bytes: Option<u64>,
@@ -348,6 +350,10 @@ impl AppConfig {
         } else {
             vec!["en".to_string(), "original".to_string()]
         };
+
+        let english_audio_only = parse_env_bool("ENGLISH_AUDIO_ONLY")?
+            .or(file_cfg.english_audio_only)
+            .unwrap_or(true);
 
         let hindi_only = parse_env_bool("HINDI_ONLY")?
             .or(file_cfg.hindi_only)
@@ -661,6 +667,7 @@ impl AppConfig {
             ultra_fast_mode,
             remote_config_url,
             preferred_audio,
+            english_audio_only,
             hindi_only,
             english_subtitles_only,
             max_file_size_bytes,
@@ -742,6 +749,7 @@ impl AppConfig {
             ultra_fast_mode: false,
             remote_config_url: None,
             preferred_audio: vec!["en".to_string(), "original".to_string()],
+            english_audio_only: false,
             hindi_only: false,
             english_subtitles_only: false,
             max_file_size_bytes: Some(5 * 1024 * 1024 * 1024),
