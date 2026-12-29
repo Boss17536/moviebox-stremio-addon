@@ -164,6 +164,12 @@ See [`.env.example`](.env.example) for all options. Key toggles:
 
 ---
 
+## Customize With AI (Beginner Guide)
+
+Want Hindi, Spanish, Italian, or Portuguese ranked first, **4K/1080p only**, or your own local provider? Follow **[`docs/AI-CUSTOMIZATION.md`](docs/AI-CUSTOMIZATION.md)** for copy-pasteable AI prompts and build commands — customizing ranking weights, filters, or adding providers **does not slow down** the caching, async fan-out, or proxy architecture.
+
+---
+
 ## Security, Verification & Build from Source
 
 See [`SECURITY.md`](SECURITY.md) for the full security model. Every release binary is compiled transparently by GitHub Actions with **SHA-256 checksum verification** built into all four installers and **GitHub Build Provenance Attestations**.
