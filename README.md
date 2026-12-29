@@ -27,7 +27,7 @@
 
 [![Rust Media Resolver Speed Demo](assets/demo-preview.gif)](assets/demo.mp4)
 
-> Click the preview above to watch the **[full 720p HD demo video with audio (`assets/demo.mp4`)](assets/demo.mp4)** — showing instant lookups & playback across Movies and Anime (*Inception*, *Caddo Lake*, *Black Clover*, *Split*, *Triangle*, *My Hero Academia*, and *Dr. Stone*).
+> Click the preview above to watch the **[full 720p HD demo video with audio (`assets/demo.mp4`)](assets/demo.mp4)** — showing real-time lookups, automatic subtitles, and instant playback in Stremio (*Frisco King* and *Tulsa King*).
 
 > [!WARNING]
 > **Beta Notice**
