@@ -3082,38 +3082,64 @@ fn test_english_audio_only_guard_filters_non_english_and_prefers_english() {
 
     let s_en = mk("English", Some("Movie.2025.1080p.English.Dub.m3u8"), false, false, 1080);
     let s_hi = mk("Hindi", Some("Movie.2025.1080p.Hindi.Dubbed.m3u8"), true, false, 1080);
+    let s_ta = mk("Tamil", Some("Movie.2025.1080p.Tamil.m3u8"), false, false, 1080);
+    let s_te = mk("Telugu", Some("Movie.2025.1080p.Telugu.m3u8"), false, false, 1080);
+    let s_fr = mk("French", Some("Movie.2025.1080p.FRENCH.m3u8"), false, false, 1080);
+    let s_de = mk("German", Some("Movie.2025.1080p.German.m3u8"), false, false, 1080);
+    let s_es = mk("Spanish", Some("Movie.2025.1080p.Latino.m3u8"), false, false, 1080);
     let s_ja = mk("Japanese", Some("Anime.S01E01.1080p.JPN.m3u8"), false, false, 1080);
     let s_dual_hi_en = mk("English", Some("Movie.2025.1080p.Hindi.English.Dual.m3u8"), false, true, 1080);
-    let s_unk = mk("Unknown", Some("Movie.2025.720p.WEB-DL.m3u8"), false, false, 720);
-    // Word-boundary check: "The Shining" / "Space" must NOT falsely match "hin" / "spa"
+    let s_unk = mk("Original", Some("Movie.2025.1080p.WEB-DL.m3u8"), false, false, 1080);
+    // Word-boundary check: "The Shining" must NOT falsely match "hin"
     let s_shining_en = mk("English", Some("The.Shining.In.Space.1080p.m3u8"), false, false, 1080);
 
     assert!(is_english_audio_allowed(&s_en, None, &cfg));
     assert!(!is_english_audio_allowed(&s_hi, None, &cfg));
-    assert!(!is_english_audio_allowed(&s_ja, None, &cfg));
-    assert!(!is_english_audio_allowed(&s_dual_hi_en, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_ta, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_te, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_fr, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_de, None, &cfg));
+    assert!(!is_english_audio_allowed(&s_es, None, &cfg));
+    assert!(is_english_audio_allowed(&s_ja, None, &cfg));
+    assert!(is_english_audio_allowed(&s_dual_hi_en, None, &cfg));
     assert!(is_english_audio_allowed(&s_unk, None, &cfg));
     assert!(is_english_audio_allowed(&s_shining_en, None, &cfg));
 
     let before = english_filtered_dropped_count();
-    // 1. Mixed list: keeps ONLY explicitly English streams (drops Hindi, Japanese, Hindi+English, AND Unknown)
+    // 1. Mixed list: drops banned non-English keywords (Hindi/Tamil/Telugu/French/German/Spanish);
+    //    keeps English, Original/Unknown, Japanese, and Dual Hindi+English
     let out_mixed = filter_english_audio_only(
-        vec![s_hi.clone(), s_ja.clone(), s_dual_hi_en.clone(), s_unk.clone(), s_en.clone(), s_shining_en.clone()],
+        vec![
+            s_hi.clone(),
+            s_ta.clone(),
+            s_te.clone(),
+            s_fr.clone(),
+            s_de.clone(),
+            s_es.clone(),
+            s_ja.clone(),
+            s_dual_hi_en.clone(),
+            s_unk.clone(),
+            s_en.clone(),
+            s_shining_en.clone(),
+        ],
         None,
         &cfg,
     );
-    assert_eq!(out_mixed.len(), 2);
+    assert_eq!(out_mixed.len(), 5);
     assert!(out_mixed.iter().any(|s| s.url == s_en.url));
     assert!(out_mixed.iter().any(|s| s.url == s_shining_en.url));
-    assert!(english_filtered_dropped_count() >= before + 4);
+    assert!(out_mixed.iter().any(|s| s.url == s_unk.url));
+    assert!(out_mixed.iter().any(|s| s.url == s_ja.url));
+    assert!(out_mixed.iter().any(|s| s.url == s_dual_hi_en.url));
+    assert!(english_filtered_dropped_count() >= before + 6);
 
-    // 2. No explicitly English stream, clean Unknown exists -> keeps Unknown
-    let out_unk = filter_english_audio_only(vec![s_hi.clone(), s_ja.clone(), s_unk.clone()], None, &cfg);
+    // 2. No explicitly English stream, clean Original/Unknown exists -> keeps it
+    let out_unk = filter_english_audio_only(vec![s_hi.clone(), s_ta.clone(), s_unk.clone()], None, &cfg);
     assert_eq!(out_unk.len(), 1);
     assert_eq!(out_unk[0].url, s_unk.url);
 
-    // 3. Only banned streams -> returns empty cleanly
-    let out_only_banned = filter_english_audio_only(vec![s_hi, s_ja, s_dual_hi_en], None, &cfg);
+    // 3. Only pure Hindi/Tamil/Telugu streams -> returns empty cleanly
+    let out_only_banned = filter_english_audio_only(vec![s_hi, s_ta, s_te], None, &cfg);
     assert!(out_only_banned.is_empty());
 
     // 4. Empty input -> returns empty cleanly
@@ -3321,6 +3347,132 @@ async fn test_remote_config_parses_tvvvv_domains_json_4khdhub_key() {
 
     drop(state);
     let _ = std::fs::remove_file(db_path);
+}
+
+#[test]
+fn test_quality_scoring_rewards_real_quality() {
+    use moviebox_stremio_addon::providers::ranking::{
+        parse_file_size_gb, quality_score_bonus, rank_streams_with_cap,
+    };
+
+    // parse_file_size_gb: GB/MB, decimals, spaces, case-insensitivity, and non-size rejection
+    assert!((parse_file_size_gb("2.3GB").unwrap() - 2.3).abs() < 1e-6);
+    assert!((parse_file_size_gb("1500MB").unwrap() - 1.5).abs() < 1e-6);
+    assert!((parse_file_size_gb("800 MB").unwrap() - 0.8).abs() < 1e-6);
+    assert!((parse_file_size_gb("10.5 Gb").unwrap() - 10.5).abs() < 1e-6);
+    assert!((parse_file_size_gb("Movie.2024.1080p.WEB-DL.2.3GB.mkv").unwrap() - 2.3).abs() < 1e-6);
+    assert_eq!(parse_file_size_gb("Movie.2024.1080p.100Mbps.mkv"), None);
+    assert_eq!(parse_file_size_gb("Movie.2024.1080p.WEB-DL.mkv"), None);
+
+    let mk = |filename: &str, url: &str| ResolvedStream {
+        provider: "VidRock".to_string(),
+        url: url.to_string(),
+        format: "MP4".to_string(),
+        codec: "H.264".to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: "English".to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: 1080,
+        file_size: None,
+        filename: Some(filename.to_string()),
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: false,
+        cdn_rank: 50,
+        known_size: None,
+    };
+
+    let real_webdl = mk("Movie.2024.1080p.WEB-DL.2GB.mp4", "https://cdn.example/webdl.mp4");
+    let fake_1080p = mk("Movie.2024.1080p.300MB.mp4", "https://cdn.example/fake1080.mp4");
+    let remux_same_res = mk("Movie.2024.1080p.Remux.2GB.mp4", "https://cdn.example/remux.mp4");
+    let cam_stream = mk("Movie.2024.1080p.HDCAM.mp4", "https://cdn.example/cam.mp4");
+
+    assert!(quality_score_bonus(&real_webdl) > quality_score_bonus(&fake_1080p));
+    assert!(quality_score_bonus(&remux_same_res) > quality_score_bonus(&real_webdl));
+    assert!(quality_score_bonus(&cam_stream) <= -300);
+
+    let pref = vec!["en".to_string(), "original".to_string()];
+    let ranked = rank_streams_with_cap(
+        vec![fake_1080p.clone(), cam_stream.clone(), real_webdl.clone(), remux_same_res.clone()],
+        &pref,
+        None,
+    );
+    assert_eq!(ranked[0].url, remux_same_res.url);
+    assert_eq!(ranked[1].url, real_webdl.url);
+    assert_eq!(ranked[2].url, cam_stream.url);
+    assert_eq!(ranked[3].url, fake_1080p.url);
+
+    // Higher resolution always comes first (2160p > 1080p Unknown > 720p English)
+    let mut s_720_en = mk("Movie.2024.720p.English.mp4", "https://cdn.example/720en.mp4");
+    s_720_en.height = 720;
+    let mut s_1080_unk = mk("Movie.2024.1080p.mp4", "https://cdn.example/1080unk.mp4");
+    s_1080_unk.audio_language = "Unknown".to_string();
+    s_1080_unk.height = 1080;
+    let mut s_2160_orig = mk("Movie.2024.2160p.mp4", "https://cdn.example/2160orig.mp4");
+    s_2160_orig.audio_language = "Original".to_string();
+    s_2160_orig.height = 2160;
+    let res_ranked = rank_streams_with_cap(
+        vec![s_720_en.clone(), s_1080_unk.clone(), s_2160_orig.clone()],
+        &pref,
+        None,
+    );
+    assert_eq!(res_ranked[0].url, s_2160_orig.url);
+    assert_eq!(res_ranked[1].url, s_1080_unk.url);
+    assert_eq!(res_ranked[2].url, s_720_en.url);
+}
+
+#[test]
+fn test_quality_first_flag_drops_fake_1080p() {
+    use moviebox_stremio_addon::providers::ranking::filter_quality_first;
+
+    let db_path = test_db_path("quality_first");
+    let mut cfg = AppConfig::for_test("quality_first_secret_123456", db_path.clone());
+    assert!(!cfg.quality_first, "QUALITY_FIRST must default to false");
+
+    let mk = |filename: &str, url: &str| ResolvedStream {
+        provider: "VidRock".to_string(),
+        url: url.to_string(),
+        format: "MP4".to_string(),
+        codec: "H.264".to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: "English".to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: 1080,
+        file_size: None,
+        filename: Some(filename.to_string()),
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: false,
+        cdn_rank: 50,
+        known_size: None,
+    };
+
+    let good_1080p = mk("Movie.2024.1080p.WEB-DL.2.1GB.mp4", "https://cdn.example/good.mp4");
+    let fake_1080p = mk("Movie.2024.1080p.500MB.mp4", "https://cdn.example/fake.mp4");
+    let cam_stream = mk("Movie.2024.1080p.HDTS.1.2GB.mp4", "https://cdn.example/cam.mp4");
+    let streams = vec![good_1080p.clone(), fake_1080p, cam_stream];
+
+    // Default false preserves all streams untouched
+    let out_default = filter_quality_first(streams.clone(), &cfg);
+    assert_eq!(out_default.len(), 3);
+
+    // QUALITY_FIRST=true drops sub-800MB 1080p and CAM/TS streams
+    cfg.quality_first = true;
+    let out_strict = filter_quality_first(streams, &cfg);
+    assert_eq!(out_strict.len(), 1);
+    assert_eq!(out_strict[0].url, good_1080p.url);
+
+    let _ = std::fs::remove_file(&db_path);
 }
 
 

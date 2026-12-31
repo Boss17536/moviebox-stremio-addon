@@ -63,6 +63,7 @@ struct FileConfig {
     remote_config_url: Option<String>,
     preferred_audio: Option<Vec<String>>,
     english_audio_only: Option<bool>,
+    quality_first: Option<bool>,
     hindi_only: Option<bool>,
     english_subtitles_only: Option<bool>,
     max_file_size_gb: Option<f64>,
@@ -70,6 +71,7 @@ struct FileConfig {
     sqlite_path: Option<String>,
     cinemeta_base_url: Option<String>,
     moviebox_hosts: Option<Vec<String>>,
+    enable_moviebox: Option<bool>,
     fourkhdhub_hosts: Option<Vec<String>>,
     fourkhdhub_url: Option<String>,
     dramachi_url: Option<String>,
@@ -146,6 +148,7 @@ pub struct AppConfig {
     pub remote_config_url: Option<String>,
     pub preferred_audio: Vec<String>,
     pub english_audio_only: bool,
+    pub quality_first: bool,
     pub hindi_only: bool,
     pub english_subtitles_only: bool,
     pub max_file_size_bytes: Option<u64>,
@@ -153,6 +156,7 @@ pub struct AppConfig {
     pub sqlite_path: PathBuf,
     pub cinemeta_base_url: String,
     pub moviebox_hosts: Vec<String>,
+    pub enable_moviebox: bool,
     pub fourkhdhub_hosts: Vec<String>,
     pub dramachi_url: String,
     pub enable_fourkhdhub: bool,
@@ -355,6 +359,10 @@ impl AppConfig {
             .or(file_cfg.english_audio_only)
             .unwrap_or(true);
 
+        let quality_first = parse_env_bool("QUALITY_FIRST")?
+            .or(file_cfg.quality_first)
+            .unwrap_or(false);
+
         let hindi_only = parse_env_bool("HINDI_ONLY")?
             .or(file_cfg.hindi_only)
             .unwrap_or(false);
@@ -365,7 +373,7 @@ impl AppConfig {
 
         let max_file_size_gb = parse_env_f64("MAX_FILE_SIZE_GB")?
             .or(file_cfg.max_file_size_gb)
-            .unwrap_or(5.0);
+            .unwrap_or(0.0);
         let max_file_size_bytes = if max_file_size_gb <= 0.0 {
             None
         } else {
@@ -393,6 +401,11 @@ impl AppConfig {
             file_cfg.moviebox_hosts,
             DEFAULT_MOVIEBOX_HOSTS,
         );
+
+        // Disabled by default: MovieBox DASH playback currently fails with HTTP 403 on proxy /play/.
+        let enable_moviebox = parse_env_bool("ENABLE_MOVIEBOX")?
+            .or(file_cfg.enable_moviebox)
+            .unwrap_or(false);
 
         let fourkhdhub_hosts = {
             let raw = env_non_empty("FOURKHDHUB_URLS")
@@ -422,13 +435,15 @@ impl AppConfig {
             .or(file_cfg.enable_fourkhdhub)
             .unwrap_or(true);
 
+        // Disabled by default: Dramachi MKV CDN hosts time out with HTTP 502.
         let enable_dramachi = parse_env_bool("ENABLE_DRAMACHI")?
             .or(file_cfg.enable_dramachi)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
+        // Disabled by default: OllyEmbed returns empty results upstream.
         let enable_ollyembed = parse_env_bool("ENABLE_OLLYEMBED")?
             .or(file_cfg.enable_ollyembed)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let ollyembed_url = env_non_empty("OLLYEMBED_URL")
             .or(file_cfg.ollyembed_url)
@@ -445,9 +460,10 @@ impl AppConfig {
             .trim_end_matches('/')
             .to_string();
 
+        // Disabled by default: Kari/MovySX upstream consistently times out.
         let enable_kari_upstream = parse_env_bool("ENABLE_KARI_UPSTREAM")?
             .or(file_cfg.enable_kari_upstream)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let movysx_api_base = env_non_empty("MOVYSX_API_BASE")
             .or(file_cfg.movysx_api_base)
@@ -510,9 +526,10 @@ impl AppConfig {
             parse_host_list(env_raw, file_list, &[])
         };
 
+        // Disabled by default: SuperEmbed returns HTTP 403 upstream.
         let enable_superembed = parse_env_bool("ENABLE_SUPEREMBED")?
             .or(file_cfg.enable_superembed)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let superembed_url = env_non_empty("SUPEREMBED_URL")
             .or(file_cfg.superembed_url)
@@ -520,9 +537,10 @@ impl AppConfig {
             .trim_end_matches('/')
             .to_string();
 
+        // Disabled by default: SmashyStream consistently times out upstream.
         let enable_smashystream = parse_env_bool("ENABLE_SMASHYSTREAM")?
             .or(file_cfg.enable_smashystream)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let smashystream_url = env_non_empty("SMASHYSTREAM_URL")
             .or(file_cfg.smashystream_url)
@@ -548,21 +566,24 @@ impl AppConfig {
 
         let videasy_cap_pass = env_non_empty("VIDEASY_CAP_PASS").or(file_cfg.videasy_cap_pass);
 
+        // Disabled by default: upstream Vidora Prism serves unauthorized-streaming block slates (atlantic.bz).
         let enable_vidora = parse_env_bool("ENABLE_VIDORA")?
             .or(file_cfg.enable_vidora)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let enable_vidrock = parse_env_bool("ENABLE_VIDROCK")?
             .or(file_cfg.enable_vidrock)
             .unwrap_or(true);
 
+        // Disabled by default: DahmerMovies upstream currently fails (0/2) even with TMDB_API_KEY.
         let enable_dahmermovies = parse_env_bool("ENABLE_DAHMERMOVIES")?
             .or(file_cfg.enable_dahmermovies)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
+        // Disabled by default: Miruro is the active anime provider.
         let enable_animeyubi = parse_env_bool("ENABLE_ANIMEYUBI")?
             .or(file_cfg.enable_animeyubi)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let vidora_site_base = env_non_empty("VIDORA_SITE_BASE")
             .or(file_cfg.vidora_site_base)
@@ -668,6 +689,7 @@ impl AppConfig {
             remote_config_url,
             preferred_audio,
             english_audio_only,
+            quality_first,
             hindi_only,
             english_subtitles_only,
             max_file_size_bytes,
@@ -675,6 +697,7 @@ impl AppConfig {
             sqlite_path,
             cinemeta_base_url,
             moviebox_hosts,
+            enable_moviebox,
             fourkhdhub_hosts,
             dramachi_url,
             enable_fourkhdhub,
@@ -750,6 +773,7 @@ impl AppConfig {
             remote_config_url: None,
             preferred_audio: vec!["en".to_string(), "original".to_string()],
             english_audio_only: false,
+            quality_first: false,
             hindi_only: false,
             english_subtitles_only: false,
             max_file_size_bytes: Some(5 * 1024 * 1024 * 1024),
@@ -757,6 +781,7 @@ impl AppConfig {
             sqlite_path,
             cinemeta_base_url: "https://v3-cinemeta.strem.io".to_string(),
             moviebox_hosts: DEFAULT_MOVIEBOX_HOSTS.iter().map(|s| (*s).to_string()).collect(),
+            enable_moviebox: true,
             fourkhdhub_hosts: DEFAULT_FOURKHDHUB_HOSTS.iter().map(|s| (*s).to_string()).collect(),
             dramachi_url: "https://api.nodeobjects.com".to_string(),
             enable_fourkhdhub: true,

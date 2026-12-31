@@ -8,18 +8,44 @@ use tracing::debug;
 static ENGLISH_FILTERED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 const BANNED_NON_ENGLISH_TOKENS: &[&str] = &[
-    "hindi", "hin", "japanese", "jap", "japan", "ja", "jpn", "tamil", "telugu", "malayalam",
-    "kannada", "bengali", "marathi", "punjabi", "spanish", "latino", "french", "german",
-    "italian", "portuguese", "korean", "chinese", "mandarin", "cantonese", "thai", "turkish",
-    "russian", "arabic",
+    // Indian regional audio keywords (matched case-insensitively)
+    "hindi", "hin", "tamil", "tam", "telugu", "tel",
+    "malayalam", "mal", "kannada", "kan", "bengali", "ben",
+    "punjabi", "pan", "marathi", "mar", "gujarati", "guj", "urdu", "urd",
+    // European & other non-English dub keywords (Japanese kept for anime subs)
+    "french", "fre", "fra", "vf", "vff", "truefrench",
+    "german", "ger", "deu", "deutsch",
+    "spanish", "spa", "espanol", "latino", "castellano",
+    "italian", "ita", "italiano",
+    "portuguese", "por", "dublado",
+    "russian", "rus",
+    "turkish", "tur",
+    "arabic", "ara",
+    "polish", "pol",
+    "dutch", "dut", "nld",
+    "indonesian", "ind",
+    "vietnamese", "vie",
+    "thai", "tha",
+    "korean", "kor",
+    "chinese", "chi", "zho", "mandarin", "cantonese",
 ];
 
-const BANNED_NON_ENGLISH_PHRASES: &[&str] = &[" hindi dub ", " hindi dubbed "];
+const BANNED_NON_ENGLISH_PHRASES: &[&str] = &[
+    " hindi dub ",
+    " hindi dubbed ",
+    " tamil dub ",
+    " tamil dubbed ",
+    " telugu dub ",
+    " telugu dubbed ",
+    " french dub ",
+    " german dub ",
+    " spanish dub ",
+];
 
 const ENGLISH_EXPLICIT_TOKENS: &[&str] = &["en", "eng", "english"];
 const ENGLISH_EXPLICIT_PHRASES: &[&str] = &[" eng dub ", " english dub ", " english audio "];
 
-/// Total streams dropped by the English-only audio guard since startup.
+/// Total streams dropped by the regional-audio guard since startup.
 pub fn english_filtered_dropped_count() -> u64 {
     ENGLISH_FILTERED_DROPPED.load(Ordering::Relaxed)
 }
@@ -32,9 +58,6 @@ enum EnglishGuardClass {
 }
 
 fn classify_for_english_guard(stream: &ResolvedStream) -> EnglishGuardClass {
-    if stream.is_hindi {
-        return EnglishGuardClass::Banned;
-    }
     // Single O(m) lowercase ASCII token pass over fast in-memory metadata fields (zero regex).
     let mut padded = String::with_capacity(
         stream.audio_language.len()
@@ -44,7 +67,7 @@ fn classify_for_english_guard(stream: &ResolvedStream) -> EnglishGuardClass {
             + 8,
     );
     padded.push(' ');
-    let mut has_banned_tok = false;
+    let mut has_banned_tok = stream.is_hindi;
     let mut has_english_tok = false;
 
     for field in [
@@ -60,7 +83,6 @@ fn classify_for_english_guard(stream: &ResolvedStream) -> EnglishGuardClass {
             let low = tok.to_ascii_lowercase();
             if BANNED_NON_ENGLISH_TOKENS.contains(&low.as_str()) {
                 has_banned_tok = true;
-                break;
             }
             if ENGLISH_EXPLICIT_TOKENS.contains(&low.as_str()) {
                 has_english_tok = true;
@@ -68,16 +90,13 @@ fn classify_for_english_guard(stream: &ResolvedStream) -> EnglishGuardClass {
             padded.push_str(&low);
             padded.push(' ');
         }
-        if has_banned_tok {
-            return EnglishGuardClass::Banned;
-        }
     }
 
-    if BANNED_NON_ENGLISH_PHRASES.iter().any(|p| padded.contains(p)) {
-        return EnglishGuardClass::Banned;
-    }
     if has_english_tok || ENGLISH_EXPLICIT_PHRASES.iter().any(|p| padded.contains(p)) {
         return EnglishGuardClass::English;
+    }
+    if has_banned_tok || BANNED_NON_ENGLISH_PHRASES.iter().any(|p| padded.contains(p)) {
+        return EnglishGuardClass::Banned;
     }
     EnglishGuardClass::Unknown
 }
@@ -95,9 +114,10 @@ pub fn is_english_audio_allowed(
     classify_for_english_guard(stream) != EnglishGuardClass::Banned
 }
 
-/// Two-pass O(n) in-memory English-only audio guard run before ranking/formatting:
-/// 1) Prefer explicitly English streams (with zero banned non-English markers).
-/// 2) If none exist, keep unknown-language streams (with zero banned non-English markers).
+/// Single-pass O(n) in-memory English-only audio guard run before ranking/formatting:
+/// 1) Drops streams with explicit banned non-English markers (Hindi, Tamil, French, German, etc.).
+/// 2) Keeps explicitly English AND clean Original/Unknown streams so high-res 1080p/4K streams
+///    without an explicit "English" tag are not discarded when a 720p "English" stream exists.
 /// 3) Fail-safe: on any unexpected panic, return the original unfiltered list untouched.
 pub fn filter_english_audio_only(
     streams: Vec<ResolvedStream>,
@@ -109,23 +129,19 @@ pub fn filter_english_audio_only(
     }
     let original_len = streams.len();
     let plan = catch_unwind(AssertUnwindSafe(|| {
-        let mut english_indices = Vec::new();
-        let mut unknown_indices = Vec::new();
+        let mut keep_indices = Vec::with_capacity(streams.len());
         for (idx, s) in streams.iter().enumerate() {
             if !is_english_audio_allowed(s, meta, config) {
                 continue;
             }
-            match classify_for_english_guard(s) {
-                EnglishGuardClass::English => english_indices.push(idx),
-                EnglishGuardClass::Unknown => unknown_indices.push(idx),
-                EnglishGuardClass::Banned => {}
+            if matches!(
+                classify_for_english_guard(s),
+                EnglishGuardClass::English | EnglishGuardClass::Unknown
+            ) {
+                keep_indices.push(idx);
             }
         }
-        if !english_indices.is_empty() {
-            english_indices
-        } else {
-            unknown_indices
-        }
+        keep_indices
     }));
 
     match plan {
@@ -367,6 +383,194 @@ pub fn score_stream_for_webos_with_cap(
     score
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn contains_token_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse a human-readable file size like `"2.3GB"`, `"1500MB"`, `"800 MB"`, or `"10.5 Gb"`
+/// into gigabytes (decimal: 1000 MB = 1 GB). Zero regex, zero heap allocations.
+pub fn parse_file_size_gb(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let num_start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let num_end = i;
+
+            let mut j = i;
+            while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j + 2 <= len {
+                let unit = &bytes[j..j + 2];
+                let unit_end = j + 2;
+                let boundary_ok = unit_end == len || !bytes[unit_end].is_ascii_alphanumeric();
+                if boundary_ok && (unit.eq_ignore_ascii_case(b"gb") || unit.eq_ignore_ascii_case(b"mb")) {
+                    if let Ok(val) = text[num_start..num_end].parse::<f64>() {
+                        if val.is_finite() && val > 0.0 {
+                            let gb = if unit.eq_ignore_ascii_case(b"gb") {
+                                val
+                            } else {
+                                val / 1000.0
+                            };
+                            return Some(gb);
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn stream_parsed_size_gb(stream: &ResolvedStream) -> Option<f64> {
+    stream
+        .filename
+        .as_deref()
+        .and_then(parse_file_size_gb)
+        .or_else(|| parse_file_size_gb(&stream.format))
+        .or_else(|| parse_file_size_gb(&stream.provider))
+}
+
+fn is_fake_low_bitrate_1080p(stream: &ResolvedStream) -> bool {
+    let fname = stream.filename.as_deref().unwrap_or("");
+    contains_ascii_ci(fname, "1080p")
+        && stream_parsed_size_gb(stream).is_some_and(|gb| gb < 0.8)
+}
+
+fn is_cam_or_ts_stream(stream: &ResolvedStream) -> bool {
+    let fields = [
+        stream.filename.as_deref().unwrap_or(""),
+        stream.format.as_str(),
+        stream.provider.as_str(),
+    ];
+    fields.iter().any(|f| {
+        contains_token_ascii_ci(f, "cam")
+            || contains_ascii_ci(f, "camrip")
+            || contains_ascii_ci(f, "hdcam")
+            || contains_ascii_ci(f, "hdts")
+            || contains_ascii_ci(f, "telesync")
+            || contains_ascii_ci(f, "telecine")
+            || contains_ascii_ci(f, "screener")
+    })
+}
+
+/// Pure in-memory metadata quality bonus/penalty inspecting only filename, format, and provider.
+pub fn quality_score_bonus(stream: &ResolvedStream) -> i64 {
+    let fields = [
+        stream.filename.as_deref().unwrap_or(""),
+        stream.format.as_str(),
+        stream.provider.as_str(),
+    ];
+    let any_ci = |needles: &[&str]| -> bool {
+        fields
+            .iter()
+            .any(|f| needles.iter().any(|n| contains_ascii_ci(f, n)))
+    };
+
+    let mut bonus: i64 = 0;
+
+    if any_ci(&[
+        "remux",
+        "uhd",
+        "hdr10",
+        "hdr",
+        "dolby vision",
+        "dts-hd",
+        "truehd",
+        "atmos",
+        "flac",
+    ]) || fields.iter().any(|f| contains_token_ascii_ci(f, "dv"))
+    {
+        bonus += 300;
+    }
+
+    if any_ci(&["web-dl", "webdl", "bluray", "bdrip", "brrip"]) {
+        bonus += 200;
+    }
+
+    if any_ci(&["hevc", "x265", "10bit"]) {
+        bonus += 150;
+    }
+
+    if let Some(gb) = stream_parsed_size_gb(stream) {
+        let whole_gb = (gb.floor() as i64).clamp(0, 10);
+        bonus += whole_gb * 100;
+    }
+
+    if any_ci(&["ddp5.1", "dd5.1", "ddp 5.1"]) {
+        bonus += 50;
+    }
+
+    if is_fake_low_bitrate_1080p(stream) {
+        bonus -= 500;
+    }
+
+    if is_cam_or_ts_stream(stream) {
+        bonus -= 300;
+    }
+
+    if any_ci(&["480p"]) {
+        bonus -= 200;
+    }
+
+    bonus
+}
+
+/// When `QUALITY_FIRST=true`, hard-drop fake low-bitrate 1080p (< 0.8 GB) and CAM/TS streams
+/// before ranking. When false (default), returns the list untouched.
+pub fn filter_quality_first(
+    streams: Vec<ResolvedStream>,
+    config: &AppConfig,
+) -> Vec<ResolvedStream> {
+    if !config.quality_first || streams.is_empty() {
+        return streams;
+    }
+    streams
+        .into_iter()
+        .filter(|s| !is_fake_low_bitrate_1080p(s) && !is_cam_or_ts_stream(s))
+        .collect()
+}
+
 pub fn rank_streams(streams: Vec<ResolvedStream>, preferred_audio: &[String]) -> Vec<ResolvedStream> {
     rank_streams_with_cap(streams, preferred_audio, Some(DEFAULT_MAX_FILE_SIZE_BYTES))
 }
@@ -377,10 +581,16 @@ pub fn rank_streams_with_cap(
     max_file_size_bytes: Option<u64>,
 ) -> Vec<ResolvedStream> {
     streams.sort_by(|a, b| {
-        let sb = score_stream_for_webos_with_cap(b, preferred_audio, max_file_size_bytes);
-        let sa = score_stream_for_webos_with_cap(a, preferred_audio, max_file_size_bytes);
-        sb.cmp(&sa)
+        let a_banned = classify_audio_tier(a) == AudioTier::BannedRegional;
+        let b_banned = classify_audio_tier(b) == AudioTier::BannedRegional;
+        let sb = score_stream_for_webos_with_cap(b, preferred_audio, max_file_size_bytes) as i64
+            + quality_score_bonus(b);
+        let sa = score_stream_for_webos_with_cap(a, preferred_audio, max_file_size_bytes) as i64
+            + quality_score_bonus(a);
+        a_banned
+            .cmp(&b_banned)
             .then_with(|| b.height.cmp(&a.height))
+            .then_with(|| sb.cmp(&sa))
             .then_with(|| b.cdn_rank.cmp(&a.cdn_rank))
     });
     streams

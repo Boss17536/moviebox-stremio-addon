@@ -40,9 +40,10 @@ use crate::providers::miruro::MiruroClient;
 use crate::providers::moviebox::MovieBoxClient;
 use crate::providers::ollyembed::OllyEmbedClient;
 use crate::providers::ranking::{
-    filter_english_audio_only, filter_preferred_hindi_streams, format_stremio_stream_with_meta,
-    is_english_subtitle, is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
-    score_stream_for_webos_with_cap, sort_subtitles_english_first, StremioStream, StremioSubtitle,
+    filter_english_audio_only, filter_preferred_hindi_streams, filter_quality_first,
+    format_stremio_stream_with_meta, is_english_subtitle, is_fast_english_1080p_hit,
+    is_soft_grace_hit, rank_streams_with_cap, score_stream_for_webos_with_cap,
+    sort_subtitles_english_first, StremioStream, StremioSubtitle,
 };
 use crate::user_config::{AudioPref, UserConfig};
 use crate::providers::smashystream::SmashyStreamClient;
@@ -330,6 +331,7 @@ impl ProviderHub {
         } else {
             filtered_streams
         };
+        let filtered_streams = filter_quality_first(filtered_streams, &self.config);
 
         let mut ranked = rank_streams_with_cap(
             filtered_streams,
@@ -545,7 +547,11 @@ impl ProviderHub {
         let ultra_fast = self.config.ultra_fast_mode;
 
         // MovieBox (primary signed mobile BFF — always requires Referer/Cookie headers, so skipped in DIRECT_LINK_MODE)
-        if !ultra_fast && !self.config.direct_link_mode && !self.metrics.is_provider_cooling("mb") {
+        if !ultra_fast
+            && self.config.enable_moviebox
+            && !self.config.direct_link_mode
+            && !self.metrics.is_provider_cooling("mb")
+        {
             let mb = Arc::clone(&self.moviebox);
             let meta = meta.clone();
             let season = content.season;
