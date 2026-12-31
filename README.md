@@ -1,3 +1,47 @@
+# 🚨 PROJECT ARCHIVED — SHUT DOWN 🚨
+
+**Some** are forcing me to shut this project down. That's all I will say.
+
+I built something that was simply too fast, too free, and too self-hosted for comfort. And with where AI is heading, this project was on track to become something they really didn't want: a fully self-hosted, AI-powered Netflix-like experience running on your own hardware, your own IP, for $0.
+
+So here we are. **Some** made it very clear this needs to stop. And I'm not going to fight a war I didn't ask for.
+
+---
+
+### What Made This Project Dangerous (The Features They Didn't Like)
+
+Before it gets archived, let the record show what this thing could do:
+
+- **Sub-Second Stream Resolution:** VidRock HLS lookups resolved in 400–900 ms. Miruro anime returned 19 streams + 57 subtitles in under 1 second. No buffering. No waiting. Just instant playback.
+- **Two-Tier Caching (RAM + SQLite WAL):** Repeat lookups returned in ~1 ms. Stale-While-Revalidate refreshed streams silently in the background without ever blocking playback.
+- **Zero-Copy HLS/DASH Proxy:** Rewrote playlists and proxied segments in pure RAM. No media ever touched disk. Adaptive parallel HTTP Range ring-buffer for smooth seeking on high-bitrate files.
+- **Resolution-First Ranking + Audio Filtering:** 2160p > 1080p > 720p > 480p, always. Non-English dub blocklist with 30+ language keywords. Dual-Audio and Original tracks preserved automatically.
+- **Netflix-Style Auto-Failover:** Ranked mirror groups with `bingeGroup` hints so Stremio automatically fell back to the next stream if a CDN died. EWMA latency-scored host pools.
+- **One-Command Install, Any Platform:** Windows, macOS, Linux, Raspberry Pi, Android (Termux), Docker. SHA-256 verified binaries. 64-char secret key. HTTPS tunnel printed and ready to paste. Zero accounts. Zero telemetry. $0 forever.
+- **Universal Nuvio Plugin (ES5 + QuickJS):** Ran on Android, Android TV, LG webOS, Samsung Tizen, and Desktop. Precomputed AES-256-CTR S-box. 5.6× faster crypto on cold TV CPUs. UTF-16 sort fix so #1 always stayed #1.
+- **Self-Hosted on YOUR Residential IP:** No datacenter. No cloud billing. No rate limits. No single point of failure. Your laptop, your Pi, your phone. Your rules.
+
+And with AI? This was heading toward **automated provider discovery, intelligent quality verification, and a fully self-hosted Netflix-like UI.** All free. All local. All yours.
+
+**Some** decided that future shouldn't exist.
+
+---
+
+### What Happens Now
+
+- **No more updates. No more fixes. No more providers.**
+- Both repositories are **Archived (Read-Only).**
+- The code stays **MIT Licensed.** Fork it. Study it. Build on it. The architecture docs, benchmarks, and tests are all still here.
+- I will not be responding to issues, PRs, or DMs about reviving this project.
+
+Thank you to every single person who starred, forked, tested, and believed in this. We proved that one person with Rust, Tokio, and a laptop could outperform entire server farms.
+
+The house always wins. But for a few weeks, we played their game and we played it fast. 🍻
+
+*— Boss17536*
+
+---
+
 <div align="center">
 
 # Rust Media Resolver
