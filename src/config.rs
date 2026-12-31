@@ -307,7 +307,7 @@ impl AppConfig {
 
         let soft_grace_ms = parse_env_u64("SOFT_GRACE_MS")?
             .or(file_cfg.soft_grace_ms)
-            .unwrap_or(5000)
+            .unwrap_or(800)
             .clamp(0, 5000);
 
         let provider_cooldown_secs = parse_env_u64("PROVIDER_COOLDOWN_SECS")?
@@ -431,9 +431,12 @@ impl AppConfig {
             .trim_end_matches('/')
             .to_string();
 
+        // Disabled by default for faster lookups & playback; set ENABLE_4KHDHUB=true
+        // (and optionally SOFT_GRACE_MS=5000) if you want permanent 1080p/4K BluRay MKVs
+        // (note: large MKV filehosts can make streams slower to start/buffer).
         let enable_fourkhdhub = parse_env_bool("ENABLE_4KHDHUB")?
             .or(file_cfg.enable_fourkhdhub)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         // Disabled by default: Dramachi MKV CDN hosts time out with HTTP 502.
         let enable_dramachi = parse_env_bool("ENABLE_DRAMACHI")?
