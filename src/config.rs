@@ -307,7 +307,7 @@ impl AppConfig {
 
         let soft_grace_ms = parse_env_u64("SOFT_GRACE_MS")?
             .or(file_cfg.soft_grace_ms)
-            .unwrap_or(800)
+            .unwrap_or(5000)
             .clamp(0, 5000);
 
         let provider_cooldown_secs = parse_env_u64("PROVIDER_COOLDOWN_SECS")?
