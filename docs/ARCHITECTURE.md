@@ -48,7 +48,7 @@ sequenceDiagram
 | `src/user_config.rs` | Parses optional allowlisted Base64URL per-request configuration overrides (`/c/{cfg}/...`) with strict size limits and `deny_unknown_fields`. |
 | `src/cache.rs` | Two-tier cache: lock-free `DashMap` + `lru` in RAM backed by bundled `rusqlite` in WAL mode (`spawn_blocking`). Implements SWR grace periods, per-key request coalescing locks, and a 5-minute background sweeper. |
 | `src/providers/mod.rs` | `ProviderHub` orchestrator. Resolves IMDb/TMDB metadata via `cinemeta.rs`, runs concurrent `tokio::task::JoinSet` lookups, applies `SOFT_GRACE_MS` early exit, and triggers next-episode prewarming. |
-| `src/providers/ranking.rs` | Scores candidates by language (English / Original / Dual-Audio priority), resolution, codec, container, and file size; tags `notWebReady` for MKV/HEVC/DTS/TrueHD; assigns consistent `behaviorHints.bingeGroup` values. |
+| `src/providers/ranking.rs` | Applies a case-insensitive non-English audio keyword blocklist (`ENGLISH_AUDIO_ONLY`), ranks higher resolutions first (`2160p > 1080p > 720p > 480p`) with quality/codec/language tie-breakers, tags `notWebReady` for MKV/HEVC/DTS/TrueHD, and assigns consistent `behaviorHints.bingeGroup` values. |
 | `src/host_pool.rs` | Tracks mirror health using EWMA latency and issues hedged backup requests after `HEDGE_DELAY_MS` when primary hosts stall. |
 | `src/metrics.rs` | Per-provider circuit breakers (`PROVIDER_COOLDOWN_SECS` cooldown on repeated failures) and live telemetry surfaced by `/health`. |
 | `src/remote_config.rs` | Optional `REMOTE_CONFIG_URL` poller that refreshes upstream host pools at startup and every 12 hours without restarting. |
@@ -68,8 +68,8 @@ sequenceDiagram
 
 ## 4. Provider Orchestration & Modes
 
-- **Default Mode (`ULTRA_FAST_MODE=false`)**: Fans out concurrently across enabled movie, TV, 4K/Remux, and anime-gated providers with a **7-second hard cap** and an **800 ms soft-grace** early exit once a high-scoring English 1080p+ stream is found.
-- **Ultra-Fast Mode (`ULTRA_FAST_MODE=true` / `addon fast`)**: Restricts fan-out to the three lowest-latency providers (**VidRock**, **Vidora Prism**, and **MovySX**) for minimal latency and lower bandwidth.
+- **Default Mode (`v0.2.5`)**: Runs **VidRock** (movies & TV) and **Miruro** (anime) by default with a **7-second hard cap** and an **800 ms soft-grace** early exit for fast HLS playback. Dead/blocked providers (`Vidora`, `MovieBox`, `Dramachi`, `OllyEmbed`, `Kari/MovySX`, `SuperEmbed`, `SmashyStream`, `DahmerMovies`, `AnimeYubi`) are disabled by default.
+- **Opt-In 1080p/4K BluRay (`ENABLE_4KHDHUB=true`)**: Enables **4KHDHub** MKV resolution (recommended with `SOFT_GRACE_MS=5000`); note that large multi-GB MKV filehosts can make lookups and stream buffering slower.
 - **Direct Link Mode (`DIRECT_LINK_MODE=true`)**: Bypasses `/play` and `/hls` proxy routes entirely, filtering out sources that require custom `Referer`/`Origin`/`Cookie` headers so free-tier cloud deployments incur zero media egress.
 
 ---

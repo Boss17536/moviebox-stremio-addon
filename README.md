@@ -46,7 +46,7 @@ Publicly hosted Stremio addons routinely suffer from datacenter IP blocks, rate 
 - **Local Deployment & Residential IP**: Requests originate from your own network with zero accounts, zero telemetry, and zero hosting fees.
 - **Async Rust Architecture**: Built on `tokio` and `axum`, concurrent provider fan-out resolves streams in parallel with hedged retries and an early-exit window (`800 ms` soft grace) instead of waiting for slow mirrors.
 - **Two-Tier Intelligent Caching**: Hot lookups return in **~1 ms** from a lock-free `DashMap` RAM cache backed by persistent SQLite WAL storage and Stale-While-Revalidate (SWR) refreshes.
-- **Full Control Over Your Instance**: Toggle between full multi-provider mode, `ULTRA_FAST_MODE` (top 3 fastest sources), or `DIRECT_LINK_MODE` (zero-egress cloud mode), and customize ranking or providers in minutes.
+- **Full Control Over Your Instance**: Lean default setup (**VidRock** for movies/TV + **Miruro** for anime) for sub-second HLS playback, optional **4KHDHub** (`ENABLE_4KHDHUB=true`) for 1080p/4K BluRay MKVs, or `DIRECT_LINK_MODE` for zero-egress cloud hosting.
 
 ---
 
@@ -59,9 +59,9 @@ Publicly hosted Stremio addons routinely suffer from datacenter IP blocks, rate 
 | **Request Coalescing & Prewarming** | Deduplicates simultaneous lookups for the same title and prewarms the next episode while you watch. | Per-key async bundle locks + background `tokio::spawn` prewarm tasks |
 | **Netflix-Style Auto-Failover** | Groups ranked mirrors so Stremio automatically falls back to the next stream if a CDN host fails. | Consistent `behaviorHints.bingeGroup` identifiers + EWMA latency-scored `HostPool` |
 | **Adaptive Range & HLS/DASH Proxy** | Smooths playback and seeking on high-bitrate files and rewrites playlists without writing media to disk. | Parallel HTTP Range ring-buffer proxy (`/play`) + zero-copy RAM segment cache (`/hls`, `/dash`) |
-| **Flexible Execution Modes** | Switch between full catalog/4K fan-out, 3-provider speed mode (`addon fast`), or zero-egress direct links. | Runtime `.env` flags: `ULTRA_FAST_MODE` & `DIRECT_LINK_MODE` |
+| **Flexible Execution Modes** | Lean fast defaults (**VidRock** + **Miruro**), opt-in 1080p/4K BluRay (`ENABLE_4KHDHUB=true`), or zero-egress direct links. | Runtime `.env` flags: `ENABLE_4KHDHUB`, `SOFT_GRACE_MS` & `DIRECT_LINK_MODE` |
 | **Auto-Healing Upstream Domains** | Refreshes upstream host lists at startup and every 12 hours without restarting or rebuilding the binary. | Optional `REMOTE_CONFIG_URL` JSON poller |
-| **Hardened Security & Ranking** | Prioritizes English/Original tracks while locking down routes, proxy tokens, and outbound requests. | Constant-time `subtle` path auth, domain-separated HMAC-SHA256 tokens, SSRF IP guard, log redaction |
+| **Hardened Security & Ranking** | Ranks higher resolutions first (`2160p > 1080p > 720p > 480p`) with a non-English audio keyword blocklist while locking down routes, proxy tokens, and outbound requests. | Constant-time `subtle` path auth, domain-separated HMAC-SHA256 tokens, SSRF IP guard, log redaction |
 
 ---
 
@@ -73,8 +73,8 @@ flowchart LR
     Router -->|"1. Check Hot Cache (~1 ms)"| RAM["DashMap RAM Cache"]
     RAM -->|"Miss"| SQLite["SQLite WAL Cache (./data/)"]
     SQLite -->|"Miss / Stale SWR"| Hub["ProviderHub (Tokio JoinSet Fan-Out)"]
-    Hub -->|"Hedged Requests + Circuit Breakers"| Providers["Upstream Providers (Default / ULTRA_FAST_MODE)"]
-    Providers --> Rank["Ranking & Deduplication (English-first, bingeGroup)"]
+    Hub -->|"Hedged Requests + Circuit Breakers"| Providers["Active Providers (VidRock + Miruro; 4KHDHub opt-in)"]
+    Providers --> Rank["Ranking & Deduplication (Resolution-first, Non-English Keyword Filter, bingeGroup)"]
     Rank -->|"Store & Coalesce"| RAM
     Rank -->|"DIRECT_LINK_MODE=false"| Proxy["HMAC-Signed Proxy (/play Range Ring-Buffer, /hls, /dash, /sub)"]
     Rank -->|"DIRECT_LINK_MODE=true"| Direct["Direct CDN URLs (Header-Free)"]
@@ -122,7 +122,7 @@ After running any one-command installer, type **`addon`** anytime to start the s
 | Command | What It Does |
 | :--- | :--- |
 | `addon` *(or `addon start`)* | Starts the server + HTTPS tunnel (if stopped) and prints your live links |
-| `addon fast` | Toggles `ULTRA_FAST_MODE` (`true` = VidRock + Vidora Prism + MovySX only; `false` = all active providers) without changing your HTTPS URL |
+| `addon fast` | Toggles `ULTRA_FAST_MODE` without changing your HTTPS URL |
 | `addon status` *(or `addon url`)* | Checks running state and prints current Universal HTTPS & LAN links |
 | `addon restart` | Cleanly restarts server + tunnel (use after editing `.env`) |
 | `addon stop` | Stops the server and managed HTTPS tunnel |
@@ -204,9 +204,14 @@ See [`.env.example`](.env.example) for the complete list of variables:
 | `BIND_ADDR` | `0.0.0.0` | Bind interface (`0.0.0.0` for LAN + tunnel; `127.0.0.1` for localhost-only) |
 | `PORT` | `7000` | HTTP listening port |
 | `DIRECT_LINK_MODE` | `false` | `false` = full local proxy; `true` = zero-egress direct CDN links only |
-| `ULTRA_FAST_MODE` | `false` | `false` = all active providers; `true` = only VidRock, Vidora Prism & MovySX |
+| `ENABLE_4KHDHUB` | `false` | Opt-in permanent 1080p/4K BluRay MKVs (set `true` + `SOFT_GRACE_MS=5000`; note: large MKV filehosts can make lookups and buffering slower) |
+| `SOFT_GRACE_MS` | `800` | Early-exit grace window in ms (`800` for fast VidRock/Miruro; raise to `5000` if enabling `ENABLE_4KHDHUB=true`) |
+| `ENGLISH_AUDIO_ONLY` | `true` | Non-English audio keyword blocklist (drops pure Hindi/Tamil/Telugu/French/German/Spanish/etc. dubs; keeps English, Original, Unknown, Dual-Audio, and Japanese anime subs) |
+| `MAX_FILE_SIZE_GB` | `0` | Optional file-size penalty cap in GB (`0` = no limit) |
 | `REMOTE_CONFIG_URL` | *(unset)* | Optional HTTPS JSON URL polled every 12h for auto-healing host lists |
 | `ANIWATCH_API_URLS` | *(unset)* | Comma-separated self-hosted `aniwatch-api` v2 URLs for 1080p HLS anime |
+
+**Active Providers (`v0.2.5`):** **VidRock** (movies & TV, fast HLS) and **Miruro** (anime, HLS + subs) are enabled by default. **4KHDHub** is opt-in (`ENABLE_4KHDHUB=true`). Dead or upstream-blocked providers (`Vidora`, `MovieBox`, `Dramachi`, `OllyEmbed`, `Kari/MovySX`, `SuperEmbed`, `SmashyStream`, `DahmerMovies`, `AnimeYubi`) are disabled by default.
 
 ### Build from Source
 
@@ -253,14 +258,9 @@ Every release binary is compiled transparently by GitHub Actions with **automate
 
 </details>
 
-### Contributing & Roadmap
+### Contributing
 
 Contributions, bug reports, and performance PRs are welcome! Read **[`CONTRIBUTING.md`](CONTRIBUTING.md)** to get started, or browse open [Issues](https://github.com/Boss17536/moviebox-stremio-addon/issues) labeled `good first issue`, `help wanted`, `performance`, or `rust`.
-
-**Planned Roadmap:**
-- Interactive web configuration UI for audio language, resolution caps, and provider toggles
-- Expanded provider health diagnostics and automated benchmark regression tracking
-- Smarter codec/device profiles for Smart TVs and browser players
 
 ### Compatibility, License & Disclaimer
 
